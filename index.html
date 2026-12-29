@@ -1,0 +1,366 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#FBFBF9" id="metaThemeColor">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="BuJo">
+<meta name="mobile-web-app-capable" content="yes">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com https://hangeul.pstatic.net data:; img-src 'self' https: data: blob:; connect-src 'self' https://api.github.com https://noembed.com; frame-src https://www.youtube-nocookie.com; object-src 'none'; base-uri 'self'; form-action 'self';">
+<link rel="manifest" href="./manifest.json">
+<link rel="apple-touch-icon" href="./icon-192.png">
+<title>BuJo · Byword Edition</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23221C15'/%3E%3Crect x='14' y='12' width='36' height='40' rx='5' fill='none' stroke='%23EEB556' stroke-width='4.5'/%3E%3Crect x='14' y='12' width='7' height='40' rx='2' fill='%23EEB556'/%3E%3Ccircle cx='28' cy='24' r='2.5' fill='%23EEB556'/%3E%3Cline x1='34' y1='24' x2='44' y2='24' stroke='%23F5ECD8' stroke-width='3.5' stroke-linecap='round'/%3E%3Ccircle cx='28' cy='33' r='2.5' fill='%23EEB556'/%3E%3Cline x1='34' y1='33' x2='44' y2='33' stroke='%23F5ECD8' stroke-width='3.5' stroke-linecap='round'/%3E%3Ccircle cx='28' cy='42' r='2.5' fill='%23EEB556'/%3E%3Cline x1='34' y1='42' x2='40' y2='42' stroke='%23F5ECD8' stroke-width='3.5' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="controls">
+      <button class="btn active" id="btnSidebar" title="사이드바 토글">☰<span class="hide-mobile-lbl"> 목록</span></button>
+      <div class="sep"></div>
+      <button class="btn" id="btnFocus" title="포커스 모드">◎ Focus</button>
+      <button class="btn" id="btnRaw" title="마크다운 원문 편집">MD</button>
+      <button class="btn active" id="btnPreview" title="이미지·링크 미리보기">미리보기</button>
+    </div>
+
+    <div class="title-center">
+      <span class="path" id="docPath"></span><span id="docName">불러오는 중...</span>
+      <span class="save-pill" id="savePill"></span>
+    </div>
+
+    <div class="controls">
+      <button class="btn" id="btnSearch" title="전역 검색 (Ctrl+K)">🔍<span class="hide-mobile-lbl"> 검색</span></button>
+      <button class="btn" id="btnMigrate" title="이전 미완료 이월 리뷰">⇄<span class="hide-mobile-lbl"> 이월</span><span class="btn-badge" id="migBadge" style="display:none"></span></button>
+      <button class="btn primary-pill" id="btnCompose" title="새 노트 · 빠른 기록 · 이미지/링크 추가">＋<span class="hide-mobile-lbl"> 기록</span></button>
+      <div class="sep"></div>
+      <button class="btn" data-font="sans">Sans</button>
+      <button class="btn" data-font="maru">마루부리</button>
+      <button class="btn" data-font="gowun">고운바탕</button>
+      <button class="btn" data-font="serif">Serif</button>
+      <button class="btn" data-font="mono">Mono</button>
+      <div class="sep"></div>
+      <button class="btn" id="btnTheme" title="다크/라이트 테마">☾</button>
+    </div>
+  </header>
+
+  <div class="body">
+    <aside class="sidebar">
+      <div>
+        <div class="nav-head">
+          <span class="nav-group-title">Inbox<span class="cnt" id="inboxTotalBadge" style="display:none"></span></span>
+          <button class="nav-action" id="btnNewInbox">+ 새 노트</button>
+        </div>
+        <div id="navInbox"></div>
+      </div>
+
+      <div>
+        <div class="nav-head">
+          <span class="nav-group-title">Contexts · 영역별<span class="cnt" id="ctxTotalBadge" style="display:none"></span></span>
+        </div>
+        <div id="navContexts"></div>
+      </div>
+
+      <div>
+        <div class="nav-head">
+          <span class="nav-group-title">Daily</span>
+          <button class="nav-action" id="btnNewDaily">+ 오늘</button>
+        </div>
+        <div id="navDaily"></div>
+      </div>
+
+      <div>
+        <div class="nav-head">
+          <span class="nav-group-title">QT · 말씀 묵상</span>
+          <button class="nav-action" id="btnNewQt">+ 오늘</button>
+        </div>
+        <div id="navQt"></div>
+      </div>
+
+      <div>
+        <div class="nav-head">
+          <span class="nav-group-title">Monthly &amp; Future</span>
+          <button class="nav-action" id="btnNewMonthly">+ 이번 달</button>
+        </div>
+        <div id="navCore"></div>
+      </div>
+
+      <div>
+        <div class="nav-head">
+          <span class="nav-group-title">Collections</span>
+          <button class="nav-action" id="btnNewCol">+ 추가</button>
+        </div>
+        <div id="navCollections"></div>
+      </div>
+
+      <div>
+        <div class="nav-head"><span class="nav-group-title">Weekly · Gemini</span></div>
+        <div id="navWeekly"></div>
+      </div>
+
+      <div class="mobile-prefs">
+        <div class="nav-head">
+          <span class="nav-group-title">화면 · 폰트</span>
+          <button type="button" class="nav-action active" id="btnMobilePreview">미리보기 켜짐</button>
+        </div>
+        <div class="mobile-font-row">
+          <button type="button" class="ctx-pill" data-font="sans">Sans</button>
+          <button type="button" class="ctx-pill" data-font="maru">마루부리</button>
+          <button type="button" class="ctx-pill" data-font="gowun">고운바탕</button>
+          <button type="button" class="ctx-pill" data-font="serif">Serif</button>
+          <button type="button" class="ctx-pill" data-font="mono">Mono</button>
+        </div>
+      </div>
+
+      <div class="symbol-legend">
+        <span><b>•</b> 할 일</span>
+        <span><b>×</b> 완료</span>
+        <span><b>~</b> 취소</span>
+        <span><b>&gt;</b> 이월</span>
+        <span><b>&lt;</b> 스케줄</span>
+        <span><b>○</b> 일정</span>
+        <span><b>–</b> 메모</span>
+        <span><b>*</b> 중요</span>
+      </div>
+    </aside>
+
+    <main class="canvas-wrap" id="canvasWrap">
+      <div class="canvas" id="canvas"></div>
+    </main>
+    <div class="sidebar-backdrop" id="sidebarBackdrop"></div>
+  </div>
+
+  <footer class="statusbar">
+    <div class="status-side">
+      <span id="statChars">0자</span>
+      <span id="statTasks">0/0 완료</span>
+      <span id="statTip">기호 클릭: 완료 · 드래그: 영역 이동 · 더블클릭: 수정 · 이미지 붙여넣기(Ctrl+V)</span>
+    </div>
+    <div class="status-side">
+      <button class="sync-btn" id="btnGhSettings" style="display:none">⚙ GitHub</button>
+      <span><i class="dot" id="syncDot"></i><span id="syncText">준비됨</span></span>
+      <button class="sync-btn" id="btnSync">↻ 동기화</button>
+    </div>
+  </footer>
+</div>
+
+<input type="file" id="hiddenImageInput" accept="image/*" style="display:none" />
+<div class="lightbox" id="lightbox"><img id="lightboxImg" alt="" /></div>
+<div class="toast" id="toast"><span id="toastMsg"></span><button type="button" id="toastAction" style="display:none">열기</button></div>
+<div class="ctx-drag-dock" id="ctxDragDock" aria-hidden="true"></div>
+<div class="ctx-touch-ghost" id="ctxTouchGhost"></div>
+
+<!-- Global Search Modal (Mobile-first top-aligned + Ctrl+K) -->
+<div class="modal-overlay top-aligned" id="searchModal">
+  <div class="modal-card">
+    <div class="search-input-wrap">
+      <span>🔍</span>
+      <input id="searchInput" placeholder="제목, 본문, @영역, #태그 검색..." autocomplete="off" />
+      <button type="button" class="modal-close" id="btnCloseSearch">×</button>
+    </div>
+    <div class="search-chips" id="searchChips">
+      <button type="button" class="ctx-pill active" data-search-cat="all">전체</button>
+      <button type="button" class="ctx-pill" data-search-cat="daily">데일리</button>
+      <button type="button" class="ctx-pill" data-search-cat="qt">QT</button>
+      <button type="button" class="ctx-pill" data-search-cat="collections">컬렉션</button>
+      <button type="button" class="ctx-pill" data-search-cat="inbox">인박스</button>
+      <button type="button" class="ctx-pill" data-search-cat="weekly">주간</button>
+    </div>
+    <div class="search-results" id="searchResults"></div>
+  </div>
+</div>
+
+<!-- Migration Review Modal -->
+<div class="modal-overlay" id="migrateModal">
+  <div class="modal-card">
+    <div class="modal-head">
+      <h2>⇄ 이월 리뷰 (이전 미완료 정리)</h2>
+      <button type="button" class="modal-close" id="btnCloseMigrate">×</button>
+    </div>
+    <div class="modal-body" id="migrateBody"></div>
+  </div>
+</div>
+
+<!-- Unified Quick Compose / New Note Sheet -->
+<div class="modal-overlay top-aligned" id="composeModal">
+  <div class="modal-card">
+    <div class="modal-head">
+      <h2>＋ 빠른 기록 · 새 노트</h2>
+      <button type="button" class="modal-close" id="btnCloseCompose">×</button>
+    </div>
+    <div class="tab-bar">
+      <button type="button" class="tab-btn active" data-compose-tab="quick">빠른 항목 추가</button>
+      <button type="button" class="tab-btn" data-compose-tab="note">새 노트 작성</button>
+    </div>
+    <div class="modal-body" id="composeQuickPane">
+      <div class="field">
+        <label>저장 위치</label>
+        <select id="qTargetSelect"></select>
+      </div>
+      <div class="field" id="qSectionField">
+        <label>추가할 섹션</label>
+        <select id="qSectionSelect"></select>
+      </div>
+      <div class="field">
+        <label>유형 · 영역</label>
+        <div class="chip-row" id="qMetaChips">
+          <button type="button" class="ctx-pill active" data-q-sym="todo">• 할 일</button>
+          <button type="button" class="ctx-pill" data-q-sym="priority">* 중요</button>
+          <button type="button" class="ctx-pill" data-q-sym="event">○ 일정</button>
+          <button type="button" class="ctx-pill" data-q-sym="note">– 메모</button>
+        </div>
+        <div class="chip-row" id="qCtxChips" style="margin-top:6px">
+          <button type="button" class="ctx-pill active" data-q-ctx="auto">영역 자동</button>
+          <button type="button" class="ctx-pill ctx-tone ctx-work" data-q-ctx="직장">@직장</button>
+          <button type="button" class="ctx-pill ctx-tone ctx-home" data-q-ctx="집">@집</button>
+          <button type="button" class="ctx-pill ctx-tone ctx-out" data-q-ctx="외출">@외출</button>
+          <button type="button" class="ctx-pill ctx-tone ctx-any" data-q-ctx="어디서나">@어디서나</button>
+          <button type="button" class="ctx-pill" data-q-ctx="none">없음</button>
+        </div>
+      </div>
+      <div class="field">
+        <label>내용 (URL 붙여넣기 · 스크린샷 Ctrl+V 가능)</label>
+        <textarea id="qContentInput" rows="3" placeholder="할 일, 메모, 유튜브/웹페이지 URL을 입력하세요..."></textarea>
+        <div class="media-bar">
+          <button type="button" class="triage-btn" id="btnQAttachImg">🖼️ 사진/이미지 첨부</button>
+          <button type="button" class="triage-btn" id="btnQSmartLink">🔗 URL 제목 자동 변환</button>
+          <span id="qAttachStatus" style="font-size:11px;color:var(--bw-syntax)"></span>
+        </div>
+        <div class="attach-preview-list" id="qAttachList"></div>
+      </div>
+    </div>
+
+    <div class="modal-body" id="composeNotePane" style="display:none">
+      <div class="field">
+        <label>노트 종류</label>
+        <select id="nTypeSelect">
+          <option value="inbox">인박스 노트 (bujo/inbox/)</option>
+          <option value="collection">컬렉션 (bujo/collections/ · 목차 자동 연결)</option>
+          <option value="daily">데일리 로그 (특정 날짜)</option>
+          <option value="monthly">월간 로그 (퓨처 로그 일정 자동 가져오기)</option>
+        </select>
+      </div>
+      <div class="field" id="nTitleField">
+        <label>제목</label>
+        <input id="nTitleInput" placeholder="예: 위스키 시음 노트, 2027 가족 버킷리스트..." />
+      </div>
+      <div class="field" id="nDateField" style="display:none">
+        <label id="nDateLabel">날짜</label>
+        <input id="nDateInput" type="date" />
+      </div>
+      <div class="field" id="nBodyField">
+        <label>본문 (선택 · 이미지 첨부 및 URL 변환 가능)</label>
+        <textarea id="nBodyInput" rows="5" placeholder="- [ ] 첫 번째 항목&#10;- `–` 메모나 링크..."></textarea>
+        <div class="media-bar">
+          <button type="button" class="triage-btn" id="btnNAttachImg">🖼️ 사진/이미지 첨부</button>
+          <button type="button" class="triage-btn" id="btnNSmartLink">🔗 URL 제목 자동 변환</button>
+          <span id="nAttachStatus" style="font-size:11px;color:var(--bw-syntax)"></span>
+        </div>
+        <div class="attach-preview-list" id="nAttachList"></div>
+      </div>
+    </div>
+
+    <div class="modal-foot">
+      <button type="button" class="gh-btn" id="btnComposeCancel">취소</button>
+      <button type="button" class="gh-btn primary" id="btnComposeSubmit">저장</button>
+    </div>
+  </div>
+</div>
+
+<!-- Conflict Resolution Modal (Protects against Lost Updates!) -->
+<div class="modal-overlay" id="conflictModal">
+  <div class="modal-card">
+    <div class="modal-head">
+      <h2>⚠ 동시 수정 충돌 감지</h2>
+      <button type="button" class="modal-close" id="btnCloseConflict">×</button>
+    </div>
+    <div class="modal-body">
+      <p style="font-size:13px;line-height:1.6;color:var(--bw-text-soft);margin-bottom:12px">
+        다른 기기(또는 백그라운드 동기화)에서 <strong id="conflictPathLabel"></strong> 파일이 먼저 수정되었습니다.
+        데이터 유실을 막기 위해 자동 덮어쓰기를 중단했습니다.
+      </p>
+      <div class="field">
+        <label>원격(최신) 내용 미리보기</label>
+        <textarea id="conflictRemotePreview" readonly rows="6"></textarea>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button type="button" class="gh-btn" id="btnConflictReload">원격 최신본 불러오기</button>
+      <button type="button" class="gh-btn primary" id="btnConflictOverwrite">내 수정본으로 덮어쓰기</button>
+    </div>
+  </div>
+</div>
+
+<!-- GitHub Setup Modal (Standalone Web / Mobile PWA Mode) -->
+<div class="modal-overlay" id="ghModal">
+  <div class="modal-card" style="max-width:440px">
+    <div class="modal-head">
+      <h2>GitHub 저장소 연결</h2>
+      <button type="button" class="modal-close" id="btnGhCancel">×</button>
+    </div>
+    <div class="modal-body">
+      <p style="font-size:12.5px;color:var(--bw-text-soft);line-height:1.6;margin-bottom:14px">
+        비공개 <code>homepc</code> 저장소와 직접 동기화합니다. 토큰은 이 기기 브라우저 내부에만 저장되며 외부 서버로 전송되지 않습니다.
+      </p>
+      <div class="field gh-row-2">
+        <div>
+          <label for="ghRepoInp">저장소 (owner/repo)</label>
+          <input id="ghRepoInp" value="Halryang/homepc" autocomplete="off" />
+        </div>
+        <div>
+          <label for="ghBranchInp">브랜치</label>
+          <input id="ghBranchInp" value="main" autocomplete="off" />
+        </div>
+      </div>
+      <div class="field">
+        <label for="ghTokenInp">GitHub Personal Access Token (Contents 읽기/쓰기)</label>
+        <input id="ghTokenInp" type="password" placeholder="github_pat_... 또는 ghp_..." autocomplete="off" />
+      </div>
+      <div class="field">
+        <label for="ghDefCtxInp">이 기기의 기본 우선 영역</label>
+        <select id="ghDefCtxInp">
+          <option value="어디서나">@어디서나 (모바일 기본 추천)</option>
+          <option value="집">@집</option>
+          <option value="직장">@직장</option>
+          <option value="외출">@외출</option>
+          <option value="">지정 안 함</option>
+        </select>
+      </div>
+      <div class="gh-err" id="ghErrMsg"></div>
+      <div class="gh-help">
+        GitHub → <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">Fine-grained token 발급</a>에서
+        <b>Only select repositories → homepc</b> 선택 후 <b>Contents: Read and write</b> 권한만 주면 가장 안전합니다.
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button type="button" class="gh-btn danger" id="btnGhLogout" style="display:none">연결 해제</button>
+      <button type="button" class="gh-btn primary" id="btnGhSave">연결 및 저장</button>
+    </div>
+  </div>
+</div>
+
+<!-- In-App Confirm / Prompt Dialog (iOS/iPadOS Standalone PWA Safe) -->
+<div class="modal-overlay" id="dialogModal">
+  <div class="modal-card" style="max-width:400px">
+    <div class="modal-head">
+      <h2 id="dialogTitle">확인</h2>
+      <button type="button" class="modal-close" id="btnDialogClose">×</button>
+    </div>
+    <div class="modal-body">
+      <p id="dialogMessage" style="font-size:13.5px;line-height:1.6;color:var(--bw-text-soft);margin-bottom:10px"></p>
+      <div class="field" id="dialogInputWrap" style="display:none;margin-bottom:0">
+        <input id="dialogInput" autocomplete="off" />
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button type="button" class="gh-btn" id="btnDialogCancel">취소</button>
+      <button type="button" class="gh-btn primary" id="btnDialogOk">확인</button>
+    </div>
+  </div>
+</div>
+
+<script type="module" src="./js/app.js"></script>
+</body>
+</html>

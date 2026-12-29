@@ -1,0 +1,2860 @@
+import {
+  CONTEXT_MAP,
+  addCollectionLinkToIndex, addDaysStr, baseName, buildVaultSummary,
+  escapeAttr, escapeHtml, extractBulletBlock, extractContextTag,
+  formatBulletLine, getOrderedContextKeys,
+  guessContextTag, insertBlockIntoSection, newCollectionTemplate,
+  newDailyTemplate, newInboxTemplate, newMonthlyTemplate, newQtTemplate,
+  nextMondayStr, parseBulletLine, parseFrontmatter, relativeAssetHref,
+  resolveRelativePath, searchVault, setBulletStatusAndMove,
+  setLineContextTag, slugifyFilename, stripContextTag, todayStr
+} from './bujo-core.js';
+
+import { BuJoStorage, IS_GITHUB_MODE } from './storage.js';
+import {
+  buildContextChipHtml, buildPreviewListHtml, formatAtLabelHtml,
+  renderCalloutHtml, renderFrontmatterHtml, renderInline
+} from './markdown.js';
+import {
+  compressImage, extractYoutubeId, generateAssetFilename,
+  isDirectImageUrl, isSingleHttpUrl, resolveSmartLink
+} from './media.js';
+
+// ============================================================
+// State
+// ============================================================
+const storage = new BuJoStorage({
+  onNeedAuth: (req) => openGhModal(req)
+});
+
+let vault = null; // Result of buildVaultSummary
+let currentPath = '';
+let currentContent = '';
+let currentVersion = null;
+let currentReadonly = false;
+let rawMode = false;
+let viewMode = 'file'; // 'file' | 'contexts'
+let activeContextFilter = 'all';
+let docGroupByContext = localStorage.getItem('bw_ctx_group') !== '0';
+let docContextFilter = 'all';
+let focusedBlk = 0;
+
+let showAllDaily = false;
+let showAllQt = false;
+
+// Debounced save state (properly cleared & flushed before navigation)
+let saveTimer = null;
+let pendingSave = null; // { path, content, version }
+let pendingConflict = null; // { path, localContent, latestContent, latestVersion }
+const fileOpQueues = new Map(); // per-path read-modify-write serialization queue
+const DRAFT_KEY = 'bw_draft_pending';
+
+function withFileLock(relPath, fn) {
+  const key = String(relPath || '__global__');
+  const prev = fileOpQueues.get(key) || Promise.resolve();
+  const next = prev.catch(() => {}).then(fn);
+  fileOpQueues.set(key, next);
+  next.finally(() => {
+    if (fileOpQueues.get(key) === next) fileOpQueues.delete(key);
+  });
+  return next;
+}
+
+function savePendingDraft(path, content, version) {
+  if (!path) return;
+  try {
+    localStorage.setItem(DRAFT_KEY, JSON.stringify({ path, content, version, savedAt: Date.now() }));
+  } catch {}
+}
+
+function clearPendingDraft(path = '') {
+  try {
+    if (!path) { localStorage.removeItem(DRAFT_KEY); return; }
+    const raw = localStorage.getItem(DRAFT_KEY);
+    if (!raw) return;
+    const d = JSON.parse(raw);
+    if (!d || d.path === path) localStorage.removeItem(DRAFT_KEY);
+  } catch {}
+}
+
+function readPendingDraft() {
+  try {
+    const raw = localStorage.getItem(DRAFT_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+// In-App Confirm / Prompt Dialog (replaces window.confirm/prompt for iOS/iPadOS PWA)
+let dialogResolver = null;
+function closeAppDialog(result) {
+  const modal = document.getElementById('dialogModal');
+  modal?.classList.remove('open');
+  const fn = dialogResolver;
+  dialogResolver = null;
+  if (fn) fn(result);
+}
+
+function openAppDialog({ title = '확인', message = '', isPrompt = false, placeholder = '', defaultValue = '', okText = '확인', danger = false } = {}) {
+  return new Promise(resolve => {
+    if (dialogResolver) closeAppDialog(isPrompt ? null : false);
+    dialogResolver = resolve;
+    document.getElementById('dialogTitle').textContent = title;
+    document.getElementById('dialogMessage').textContent = message;
+    const wrap = document.getElementById('dialogInputWrap');
+    const inp = document.getElementById('dialogInput');
+    const okBtn = document.getElementById('btnDialogOk');
+    okBtn.textContent = okText;
+    okBtn.className = danger ? 'gh-btn danger' : 'gh-btn primary';
+    if (isPrompt) {
+      wrap.style.display = '';
+      inp.placeholder = placeholder;
+      inp.value = defaultValue;
+    } else {
+      wrap.style.display = 'none';
+      inp.value = '';
+    }
+    document.getElementById('dialogModal').classList.add('open');
+    setTimeout(() => (isPrompt ? inp : okBtn).focus(), 30);
+  });
+}
+
+function openConfirmDialog({ title = '확인', message = '', okText = '확인', danger = false } = {}) {
+  return openAppDialog({ title, message, isPrompt: false, okText, danger });
+}
+
+function openPromptDialog({ title = '입력', message = '', placeholder = '', defaultValue = '', okText = '확인' } = {}) {
+  return openAppDialog({ title, message, isPrompt: true, placeholder, defaultValue, okText });
+}
+
+function clampPopover(pop) {
+  if (!pop) return;
+  pop.style.left = '';
+  pop.style.right = '';
+  pop.style.transform = '';
+  requestAnimationFrame(() => {
+    const rect = pop.getBoundingClientRect();
+    const pad = 12;
+    let dx = 0;
+    if (rect.left < pad) dx = pad - rect.left;
+    else if (rect.right > window.innerWidth - pad) dx = (window.innerWidth - pad) - rect.right;
+    if (dx !== 0) pop.style.transform = `translateX(${Math.round(dx)}px)`;
+  });
+}
+
+// Drag-and-drop context state
+let dragTaskState = null;
+let lastDragEndedAt = 0;
+
+// Preview memory cache
+const previewMemCache = new Map();
+let previewEnabled = localStorage.getItem('bw_preview') !== '0';
+
+// Dynamic image input callback
+let pendingImageHandler = null;
+
+// Compose sheet state
+let composeTab = 'quick';
+let qSym = 'todo';
+let qCtx = 'auto';
+let qAttachments = []; // [{ base64, dataUrl, ext, filename, size }]
+let nAttachments = [];
+
+// Search state
+let searchCategory = 'all';
+
+// ============================================================
+// Lazy Webfont Loader (Zero external fonts on default Sans!)
+// ============================================================
+const loadedFonts = new Set(['sans']);
+const FONT_STYLES = {
+  maru: {
+    css: `
+      @font-face { font-family: 'MaruBuri'; font-weight: 400; font-display: swap; src: url('https://hangeul.pstatic.net/hangeul_static/webfont/MaruBuri/MaruBuri-Regular.woff2') format('woff2'); }
+      @font-face { font-family: 'MaruBuri'; font-weight: 600; font-display: swap; src: url('https://hangeul.pstatic.net/hangeul_static/webfont/MaruBuri/MaruBuri-SemiBold.woff2') format('woff2'); }
+      @font-face { font-family: 'MaruBuri'; font-weight: 700; font-display: swap; src: url('https://hangeul.pstatic.net/hangeul_static/webfont/MaruBuri/MaruBuri-Bold.woff2') format('woff2'); }
+    `
+  },
+  gowun: { href: 'https://fonts.googleapis.com/css2?family=Gowun+Batang:wght@400;700&display=swap' },
+  serif: { href: 'https://fonts.googleapis.com/css2?family=Noto+Serif+KR:wght@400;500;600&display=swap' },
+  mono:  { href: 'https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&display=swap' }
+};
+
+function ensureFontLoaded(fontKey) {
+  if (loadedFonts.has(fontKey) || !FONT_STYLES[fontKey]) return;
+  loadedFonts.add(fontKey);
+  const cfg = FONT_STYLES[fontKey];
+  if (cfg.href) {
+    const link = document.createElement('link');
+    link.rel = 'stylesheet';
+    link.href = cfg.href;
+    document.head.appendChild(link);
+  } else if (cfg.css) {
+    const style = document.createElement('style');
+    style.textContent = cfg.css;
+    document.head.appendChild(style);
+  }
+}
+
+function applyFont(f) {
+  ensureFontLoaded(f);
+  document.body.classList.remove('font-maru', 'font-gowun', 'font-serif', 'font-mono');
+  if (f === 'maru')  document.body.classList.add('font-maru');
+  if (f === 'gowun') document.body.classList.add('font-gowun');
+  if (f === 'serif') document.body.classList.add('font-serif');
+  if (f === 'mono')  document.body.classList.add('font-mono');
+  document.querySelectorAll('[data-font]').forEach(b => b.classList.toggle('active', b.dataset.font === f));
+  localStorage.setItem('bw_font', f);
+}
+
+// ============================================================
+// Preferences & UI Utilities
+// ============================================================
+function updateThemeColorMeta() {
+  const m = document.getElementById('metaThemeColor');
+  if (m) m.content = document.body.classList.contains('dark') ? '#1B1B1D' : '#FBFBF9';
+}
+
+const isNarrowViewport = () => window.innerWidth <= 860;
+function closeMobileDrawer() {
+  if (!isNarrowViewport()) return;
+  document.body.classList.add('sidebar-hidden');
+  document.body.classList.remove('mobile-drawer-open');
+  document.getElementById('btnSidebar')?.classList.remove('active');
+}
+
+function setSavePill(txt) {
+  document.getElementById('savePill').textContent = txt;
+}
+
+let toastTimer = null;
+function showToast(msg, actionLabel, onAction) {
+  const t = document.getElementById('toast');
+  const m = document.getElementById('toastMsg');
+  const btn = document.getElementById('toastAction');
+  m.textContent = msg;
+  if (actionLabel && onAction) {
+    btn.textContent = actionLabel;
+    btn.style.display = 'inline-block';
+    btn.onclick = () => { t.classList.remove('show'); onAction(); };
+  } else {
+    btn.style.display = 'none';
+    btn.onclick = null;
+  }
+  t.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove('show'), 4500);
+}
+
+function openLightbox(src, alt) {
+  const lb = document.getElementById('lightbox');
+  const img = document.getElementById('lightboxImg');
+  img.src = src;
+  img.alt = alt || '';
+  lb.classList.add('open');
+}
+
+function bindDoubleTap(el, handler) {
+  let lastTapAt = 0, lastX = 0, lastY = 0;
+  el.addEventListener('touchend', e => {
+    if (e.changedTouches.length !== 1) return;
+    if (e.target.closest('a, button, img')) return;
+    const t = e.changedTouches[0];
+    const now = Date.now();
+    if (now - lastTapAt < 340 && Math.abs(t.clientX - lastX) < 28 && Math.abs(t.clientY - lastY) < 28) {
+      lastTapAt = 0;
+      e.preventDefault();
+      handler(e);
+    } else {
+      lastTapAt = now; lastX = t.clientX; lastY = t.clientY;
+    }
+  });
+}
+
+// Restore saved preferences
+if (localStorage.getItem('bw_dark') === '1') {
+  document.body.classList.add('dark');
+  document.getElementById('btnTheme').textContent = '☀';
+}
+updateThemeColorMeta();
+if (isNarrowViewport()) {
+  document.body.classList.add('sidebar-hidden');
+  document.getElementById('btnSidebar')?.classList.remove('active');
+}
+if (localStorage.getItem('bw_focus') === '1') {
+  document.body.classList.add('focus-mode');
+  document.getElementById('btnFocus')?.classList.add('active');
+}
+function syncPreviewButtons() {
+  document.getElementById('btnPreview')?.classList.toggle('active', previewEnabled);
+  const mob = document.getElementById('btnMobilePreview');
+  if (mob) {
+    mob.classList.toggle('active', previewEnabled);
+    mob.textContent = previewEnabled ? '미리보기 켜짐' : '미리보기 꺼짐';
+  }
+}
+
+if (!previewEnabled) {
+  document.body.classList.add('hide-previews');
+}
+syncPreviewButtons();
+applyFont(localStorage.getItem('bw_font') || 'sans');
+
+const IS_LOCALHOST = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname);
+if ('serviceWorker' in navigator && location.protocol !== 'file:' && !IS_LOCALHOST) {
+  navigator.serviceWorker.register('./sw.js').catch(() => {});
+}
+
+// ============================================================
+// Vault State & Persistence (with Flush & Conflict Protection)
+// ============================================================
+function rebuildVaultAndNav() {
+  const today = storage.lastTreeInfo.today || todayStr();
+  vault = buildVaultSummary(storage.filesMap, storage.metaMap, today);
+  renderNav();
+  updateMigrationBadge();
+}
+
+function updateMigrationBadge() {
+  const badge = document.getElementById('migBadge');
+  if (!badge || !vault) return;
+  const n = vault.migrationTasks.length;
+  if (n > 0) {
+    badge.textContent = String(n);
+    badge.style.display = 'inline-flex';
+  } else {
+    badge.style.display = 'none';
+  }
+}
+
+async function flushPendingSave({ keepalive = false } = {}) {
+  if (saveTimer !== null) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+  }
+  if (!pendingSave) return { ok: true };
+  const { path, content, version } = pendingSave;
+  pendingSave = null;
+  savePendingDraft(path, content, version);
+  const res = await persistFile(path, content, { expectedVersion: version, silentIfNotCurrent: path !== currentPath, keepalive });
+  return res || { ok: false };
+}
+
+function scheduleSave(newContent) {
+  currentContent = newContent;
+  pendingSave = { path: currentPath, content: newContent, version: currentVersion };
+  savePendingDraft(currentPath, newContent, currentVersion);
+  setSavePill('편집 중...');
+  if (saveTimer !== null) clearTimeout(saveTimer);
+  saveTimer = setTimeout(async () => {
+    saveTimer = null;
+    await flushPendingSave();
+  }, 700);
+}
+
+async function persistFile(relPath, content, { commitMsg = '', expectedVersion = null, forceOverwrite = false, silentIfNotCurrent = false, keepalive = false } = {}) {
+  const isCur = relPath === currentPath;
+  if (isCur && !silentIfNotCurrent) setSavePill('저장 중...');
+
+  const res = await storage.writeFile(relPath, content, {
+    commitMsg,
+    expectedVersion: expectedVersion ?? (isCur ? currentVersion : storage.versionMap.get(relPath)),
+    forceOverwrite,
+    keepalive
+  });
+
+  if (res && res.conflict) {
+    if (isCur) setSavePill('충돌 확인 필요');
+    openConflictModal({
+      path: relPath,
+      localContent: content,
+      latestContent: res.latestContent,
+      latestVersion: res.latestVersion
+    });
+    return { ok: false, conflict: true };
+  }
+
+  if (res && res.ok) {
+    if (isCur) {
+      currentVersion = res.version;
+      const hasNewerPending = Boolean(pendingSave && pendingSave.path === relPath);
+      const rawEl = rawMode ? document.getElementById('rawArea') : null;
+      const hasNewerRaw = Boolean(rawEl && rawEl.value !== content);
+      if (hasNewerPending) {
+        pendingSave.version = res.version;
+      }
+      if (!hasNewerPending && !hasNewerRaw) {
+        currentContent = content;
+        clearPendingDraft(relPath);
+        if (!silentIfNotCurrent) setSavePill('저장됨 ' + res.savedAt);
+      }
+    } else {
+      clearPendingDraft(relPath);
+    }
+    rebuildVaultAndNav();
+    return res;
+  }
+
+  if (isCur && !silentIfNotCurrent) setSavePill('저장 실패');
+  showToast((res && res.error) || '저장에 실패했습니다.');
+  return res || { ok: false };
+}
+
+async function saveNow(newContent, commitMsg = '') {
+  if (currentReadonly || !currentPath) return { ok: false };
+  if (saveTimer !== null) { clearTimeout(saveTimer); saveTimer = null; }
+  pendingSave = null;
+  currentContent = newContent;
+  return persistFile(currentPath, newContent, { commitMsg, expectedVersion: currentVersion });
+}
+
+function openConflictModal(info) {
+  pendingConflict = info;
+  document.getElementById('conflictPathLabel').textContent = info.path;
+  document.getElementById('conflictRemotePreview').value = info.latestContent || '';
+  document.getElementById('conflictModal').classList.add('open');
+}
+
+function closeConflictModal() {
+  document.getElementById('conflictModal').classList.remove('open');
+  pendingConflict = null;
+}
+
+// ============================================================
+// Initial Load & Navigation
+// ============================================================
+async function loadVault(selectPath = '', { forceRemote = false } = {}) {
+  let res;
+  try {
+    res = await storage.refreshVault({ forceRemoteTree: forceRemote });
+  } catch (err) {
+    document.getElementById('docName').textContent = err?.rateLimited ? 'API 한도 초과' : '불러오기 실패';
+    showToast(err?.message || '저장소를 불러오지 못했습니다.');
+    return;
+  }
+  if (!res || !res.ok) {
+    document.getElementById('docName').textContent = res?.needAuth ? 'GitHub 연결 필요' : '불러오기 실패';
+    if (res?.error && !res.needAuth) showToast(res.error);
+    return;
+  }
+  if (res.truncated) {
+    showToast('저장소 트리가 일부 생략되어 캐시 삭제를 건너뛰었습니다.');
+  } else if (res.failedBlobs > 0) {
+    showToast(`일부 문서(${res.failedBlobs}건)를 불러오지 못했습니다. 잠시 후 동기화해 주세요.`);
+  }
+
+  rebuildVaultAndNav();
+  if (storage.lastTreeInfo.lastSync) {
+    document.getElementById('syncText').textContent = storage.lastTreeInfo.lastSync.replace(/^\[[^\]]+\]\s*/, '');
+  }
+
+  const today = storage.lastTreeInfo.today || todayStr();
+  const defaultDaily =
+    vault.daily.find(d => d.name === today) ||
+    vault.daily.find(d => d.name <= today) ||
+    vault.daily[0];
+  const target = selectPath || currentPath ||
+    (defaultDaily && defaultDaily.path) ||
+    (vault.inbox[0] && vault.inbox[0].path) ||
+    (vault.core[0] && vault.core[0].path);
+
+  if (target && viewMode === 'file') {
+    await openFile(target);
+  } else if (viewMode === 'contexts') {
+    renderContextsCanvas();
+  }
+}
+
+function makeNavBtn(item, badge = '') {
+  const active = viewMode === 'file' && item.path === currentPath ? 'active' : '';
+  return `<button class="nav-item ${active}" data-open="${escapeAttr(item.path)}" title="${escapeAttr(item.title)}"><span>${escapeHtml(item.title)}</span>${badge ? `<span class="nav-badge">${escapeHtml(badge)}</span>` : ''}</button>`;
+}
+
+function renderNav() {
+  if (!vault) return;
+  const today = storage.lastTreeInfo.today || todayStr();
+  const tomorrow = addDaysStr(today, 1);
+  const defCtx = storage.lastTreeInfo.defaultContext || '';
+
+  // Inbox
+  const totalInboxOpen = vault.inbox.reduce((acc, it) => acc + (Number(it.openCount) || 0), 0);
+  const inboxBadge = document.getElementById('inboxTotalBadge');
+  if (totalInboxOpen > 0) { inboxBadge.textContent = String(totalInboxOpen); inboxBadge.style.display = 'inline-block'; }
+  else inboxBadge.style.display = 'none';
+  document.getElementById('navInbox').innerHTML =
+    vault.inbox.map(it => makeNavBtn(it, it.openCount > 0 ? String(it.openCount) : '')).join('') ||
+    `<div style="padding:4px 8px;font-size:12px;color:var(--bw-syntax)">비어 있음</div>`;
+
+  // Contexts
+  const cc = vault.contextCounts;
+  const ctxBadge = document.getElementById('ctxTotalBadge');
+  if (cc.total > 0) { ctxBadge.textContent = String(cc.total); ctxBadge.style.display = 'inline-block'; }
+  else ctxBadge.style.display = 'none';
+
+  const allActive = viewMode === 'contexts' && activeContextFilter === 'all' ? 'active' : '';
+  let ctxNavHtml = `<button class="nav-item ${allActive}" data-open-ctx="all"><span class="nav-ctx-label">전체 영역 모아보기</span>${cc.total > 0 ? `<span class="nav-badge">${cc.total}</span>` : ''}</button>`;
+  for (const key of getOrderedContextKeys(defCtx, false)) {
+    const def = CONTEXT_MAP[key];
+    const cnt = Number(cc[key]) || 0;
+    const isAct = viewMode === 'contexts' && activeContextFilter === key ? 'active' : '';
+    const here = defCtx === key ? `<span class="nav-here">여기</span>` : '';
+    ctxNavHtml +=
+      `<button class="nav-item ${isAct} ctx-tone ${def.cls}" data-open-ctx="${key}" data-ctx-drop="${key}" title="${escapeAttr(def.desc)}">` +
+        `<span class="nav-ctx-label"><span class="nav-ctx-dot" style="background:${def.dot}"></span>${formatAtLabelHtml(def.key, def.cls)}${here}</span>` +
+        `${cnt > 0 ? `<span class="nav-badge">${cnt}</span>` : ''}` +
+      `</button>`;
+  }
+  const unassignedCnt = Number(cc['미분류']) || 0;
+  if (unassignedCnt > 0) {
+    const uAct = viewMode === 'contexts' && activeContextFilter === '미분류' ? 'active' : '';
+    ctxNavHtml += `<button class="nav-item ${uAct}" data-open-ctx="미분류" data-ctx-drop=""><span class="nav-ctx-label"><span class="nav-ctx-dot" style="background:var(--bw-syntax)"></span>미분류</span><span class="nav-badge">${unassignedCnt}</span></button>`;
+  }
+  document.getElementById('navContexts').innerHTML = ctxNavHtml;
+  renderContextDragDock();
+
+  // Daily (expandable full history!)
+  const dailySlice = showAllDaily ? vault.daily : vault.daily.slice(0, 12);
+  let dailyHtml = dailySlice.map(d => {
+    let badge = d.name.slice(5);
+    if (d.name === today) badge = '오늘';
+    else if (d.name === tomorrow) badge = '내일';
+    else if (d.name > today) badge = '예정 ' + d.name.slice(5);
+    return makeNavBtn(d, badge);
+  }).join('') || `<div style="padding:4px 8px;font-size:12px;color:var(--bw-syntax)">데일리 로그 없음</div>`;
+  if (vault.daily.length > 12) {
+    dailyHtml += `<button type="button" class="nav-more-btn" id="btnToggleAllDaily">${showAllDaily ? '▲ 최근 12일만 보기' : `▼ 전체 데일리 보기 (${vault.daily.length}개)`}</button>`;
+  }
+  document.getElementById('navDaily').innerHTML = dailyHtml;
+
+  // QT (expandable full history!)
+  const qtSlice = showAllQt ? vault.qt : vault.qt.slice(0, 10);
+  let qtHtml = qtSlice.map(q => {
+    const badge = q.name === today ? '오늘' : (q.name.length >= 10 ? q.name.slice(5, 10) : '');
+    return makeNavBtn(q, badge);
+  }).join('') || `<div style="padding:4px 8px;font-size:12px;color:var(--bw-syntax)">매일 새벽 4시 자동 생성</div>`;
+  if (vault.qt.length > 10) {
+    qtHtml += `<button type="button" class="nav-more-btn" id="btnToggleAllQt">${showAllQt ? '▲ 최근 10개만 보기' : `▼ 전체 QT 보기 (${vault.qt.length}개)`}</button>`;
+  }
+  document.getElementById('navQt').innerHTML = qtHtml;
+
+  // Monthly & Future
+  const coreList = [...vault.monthly, ...vault.core];
+  document.getElementById('navCore').innerHTML = coreList.map(c => makeNavBtn(c, c.name === 'index' ? '목차' : '')).join('');
+
+  // Collections
+  document.getElementById('navCollections').innerHTML =
+    vault.collections.map(c => makeNavBtn(c, '')).join('') ||
+    `<div style="padding:4px 8px;font-size:12px;color:var(--bw-syntax)">컬렉션 없음</div>`;
+
+  // Weekly
+  document.getElementById('navWeekly').innerHTML =
+    vault.weekly.map(w => makeNavBtn(w, '자동')).join('') ||
+    `<div style="padding:4px 8px;font-size:12px;color:var(--bw-syntax)">토요일 23시 자동 생성</div>`;
+
+  bindContextDropZones(document.getElementById('navContexts'));
+}
+
+// Event delegation on sidebar (replaces dozens of re-attached listeners!)
+document.querySelector('.sidebar').addEventListener('click', e => {
+  const openBtn = e.target.closest('[data-open]');
+  if (openBtn) { closeMobileDrawer(); openFile(openBtn.dataset.open); return; }
+  const ctxBtn = e.target.closest('[data-open-ctx]');
+  if (ctxBtn) { closeMobileDrawer(); openContextsView(ctxBtn.dataset.openCtx); return; }
+  if (e.target.id === 'btnToggleAllDaily') { showAllDaily = !showAllDaily; renderNav(); return; }
+  if (e.target.id === 'btnToggleAllQt') { showAllQt = !showAllQt; renderNav(); return; }
+});
+
+async function openFile(path, { forceRemote = false } = {}) {
+  const flushRes = await flushPendingSave();
+  if (flushRes && !flushRes.ok) return;
+  const prevPath = currentPath;
+  const wasContexts = viewMode === 'contexts';
+  viewMode = 'file';
+  docContextFilter = 'all';
+
+  const res = await storage.readFile(path, { forceRemote });
+  if (!res || !res.ok) {
+    showToast(`파일을 열 수 없습니다: ${path}`);
+    return;
+  }
+  currentPath = res.path;
+  currentContent = res.content;
+  currentVersion = res.version;
+  currentReadonly = Boolean(res.readonly);
+  focusedBlk = 0;
+
+  const parts = currentPath.split('/');
+  document.getElementById('docName').textContent = parts.pop();
+  document.getElementById('docPath').textContent = parts.join('/') + '/';
+  setSavePill(currentReadonly ? '읽기 전용' : '');
+  renderNav();
+  renderCanvas();
+
+  if (prevPath !== currentPath || wasContexts) {
+    const wrap = document.getElementById('canvasWrap');
+    if (wrap) wrap.scrollTop = 0;
+  }
+}
+
+async function openContextsView(filter = 'all') {
+  const flushRes = await flushPendingSave();
+  if (flushRes && !flushRes.ok) return;
+  viewMode = 'contexts';
+  activeContextFilter = filter || 'all';
+  rawMode = false;
+  document.getElementById('btnRaw').classList.remove('active');
+  document.getElementById('docPath').textContent = 'contexts/';
+  document.getElementById('docName').textContent = activeContextFilter === 'all'
+    ? '영역별 전체 모아보기'
+    : (activeContextFilter === '미분류' ? '미분류' : `@${activeContextFilter}`);
+  setSavePill('');
+  renderNav();
+  renderContextsCanvas();
+  const wrap = document.getElementById('canvasWrap');
+  if (wrap) wrap.scrollTop = 0;
+}
+
+// ============================================================
+// Preview Hydration & Private GitHub Image Assets
+// ============================================================
+async function fetchPreviewData(url) {
+  if (previewMemCache.has(url)) return previewMemCache.get(url);
+  const p = storage.getPreview(url).catch(() => null);
+  previewMemCache.set(url, p);
+  const res = await p;
+  if (!res || !res.ok) previewMemCache.delete(url);
+  return res;
+}
+
+function renderYoutubeCard(slot, url, vid, title, author) {
+  const thumb = `https://i.ytimg.com/vi/${encodeURIComponent(vid)}/hqdefault.jpg`;
+  const t = title || 'YouTube 영상';
+  const sub = author ? `${author} · YouTube` : 'YouTube';
+  slot.innerHTML =
+    `<div class="yt-card"><div class="yt-row">` +
+      `<div class="yt-thumb-box" title="클릭해 인라인 재생"><img src="${escapeAttr(thumb)}" alt="${escapeAttr(t)}" loading="lazy" referrerpolicy="no-referrer" /><span class="yt-play">▶</span></div>` +
+      `<a class="yt-meta-link" href="${escapeAttr(url)}" target="_blank" rel="noopener noreferrer"><div class="lc-body"><div class="lc-title">${escapeHtml(t)}</div><div class="lc-site">${escapeHtml(sub)}</div></div></a>` +
+    `</div></div>`;
+  const card = slot.querySelector('.yt-card');
+  card.addEventListener('click', e => e.stopPropagation());
+  slot.querySelector('.yt-thumb-box').addEventListener('click', e => {
+    e.stopPropagation();
+    card.innerHTML =
+      `<div class="yt-player-wrap"><div class="yt-player-bar">` +
+        `<span class="yt-bar-title">${escapeHtml(t)}</span>` +
+        `<a href="${escapeAttr(url)}" target="_blank" rel="noopener noreferrer">YouTube ↗</a>` +
+        `<button type="button" class="yt-close" title="닫기">×</button>` +
+      `</div><div class="yt-iframe-box"><iframe src="https://www.youtube-nocookie.com/embed/${encodeURIComponent(vid)}?autoplay=1" allow="autoplay; encrypted-media; picture-in-picture" allowfullscreen></iframe></div></div>`;
+    card.querySelector('.yt-close').addEventListener('click', ev => {
+      ev.stopPropagation();
+      renderYoutubeCard(slot, url, vid, t, author);
+    });
+  });
+}
+
+function renderLinkCard(slot, data) {
+  if (!data || (!data.title && !data.image)) { slot.innerHTML = ''; return; }
+  const thumb = data.image ? `<img class="lc-thumb" src="${escapeAttr(data.image)}" alt="" loading="lazy" referrerpolicy="no-referrer" />` : '';
+  const desc = data.description ? `<div class="lc-desc">${escapeHtml(data.description)}</div>` : '';
+  slot.innerHTML =
+    `<a class="link-card" href="${escapeAttr(data.url)}" target="_blank" rel="noopener noreferrer">${thumb}` +
+      `<div class="lc-body"><div class="lc-title">${escapeHtml(data.title || data.site)}</div>${desc}<div class="lc-site">${escapeHtml(data.site || '')}</div></div>` +
+    `</a>`;
+  slot.querySelector('.link-card').addEventListener('click', e => e.stopPropagation());
+  slot.querySelector('.lc-thumb')?.addEventListener('error', e => e.target.remove());
+}
+
+function renderDirectImagePreview(slot, url) {
+  let label = '';
+  try { label = decodeURIComponent(new URL(url).pathname.split('/').pop() || ''); } catch {}
+  slot.innerHTML =
+    `<span class="md-img-wrap"><img src="${escapeAttr(url)}" alt="${escapeAttr(label)}" loading="lazy" referrerpolicy="no-referrer" data-lightbox-src="${escapeAttr(url)}" data-lightbox-alt="${escapeAttr(label)}" />` +
+    (label ? `<span class="md-img-cap">${escapeHtml(label)}</span>` : '') + `</span>`;
+  const img = slot.querySelector('img');
+  img.addEventListener('click', e => { e.stopPropagation(); openLightbox(url, label); });
+  img.addEventListener('error', () => { slot.innerHTML = ''; });
+}
+
+function hydratePreviews() {
+  if (!previewEnabled) return;
+  document.querySelectorAll('#canvas .preview-slot[data-preview-url]').forEach(slot => {
+    if (slot.dataset.hydrated === '1') return;
+    slot.dataset.hydrated = '1';
+    const url = slot.dataset.previewUrl;
+    if (isDirectImageUrl(url)) { renderDirectImagePreview(slot, url); return; }
+    const vid = extractYoutubeId(url);
+    if (vid) {
+      renderYoutubeCard(slot, url, vid, 'YouTube 영상', '');
+      fetchPreviewData(url).then(data => {
+        if (!slot.isConnected || slot.querySelector('iframe')) return;
+        if (data?.ok && data.title) renderYoutubeCard(slot, url, vid, data.title, data.author || '');
+      });
+      return;
+    }
+    fetchPreviewData(url).then(data => {
+      if (!slot.isConnected) return;
+      if (data?.ok) {
+        if (data.type === 'image' && data.image) renderDirectImagePreview(slot, data.image);
+        else renderLinkCard(slot, data);
+      }
+    });
+  });
+}
+
+function hydrateGhAssets() {
+  if (!IS_GITHUB_MODE || !storage.isConfigured()) return;
+  document.querySelectorAll('#canvas img[data-gh-asset]').forEach(async img => {
+    if (img.dataset.ghLoaded === '1') return;
+    img.dataset.ghLoaded = '1';
+    const objUrl = await storage.loadGhAssetBlobUrl(img.dataset.ghAsset);
+    if (objUrl && img.isConnected) {
+      img.src = objUrl;
+      if (img.dataset.lightboxSrc !== undefined) img.dataset.lightboxSrc = objUrl;
+    }
+  });
+}
+
+// ============================================================
+// Context Drag & Drop (Desktop HTML5 + Mobile/iPad Touch)
+// ============================================================
+function clearDragHighlights() {
+  document.querySelectorAll('.drag-over').forEach(el => el.classList.remove('drag-over'));
+}
+
+function renderContextDragDock() {
+  const dock = document.getElementById('ctxDragDock');
+  if (!dock) return;
+  const defCtx = storage.lastTreeInfo.defaultContext || '';
+  const items = getOrderedContextKeys(defCtx, false).map(key => {
+    const def = CONTEXT_MAP[key];
+    return `<div class="ctx-dock-zone ctx-tone ${def.cls}" data-ctx-drop="${key}"><span class="nav-ctx-dot" style="background:${def.dot};margin-right:0"></span>${formatAtLabelHtml(def.key, def.cls)}</div>`;
+  });
+  items.push(`<div class="ctx-dock-zone" data-ctx-drop="">영역 해제</div>`);
+  dock.innerHTML = `<span class="ctx-drag-dock-hint">영역에 놓기</span>${items.join('')}`;
+  bindContextDropZones(dock);
+}
+
+async function moveTaskToContext(task, targetCtx) {
+  if (!task || !task.path || typeof task.lineIndex !== 'number') return;
+  const nextCtx = targetCtx || '';
+  if (nextCtx === (task.fromCtx || '')) return;
+
+  return withFileLock(task.path, async () => {
+    const content = task.path === currentPath ? currentContent : storage.filesMap.get(task.path);
+    if (typeof content !== 'string') return;
+    const arr = content.split(/\r?\n/);
+    if (task.lineIndex < 0 || task.lineIndex >= arr.length) return;
+    arr[task.lineIndex] = setLineContextTag(arr[task.lineIndex], nextCtx);
+
+    const res = await persistFile(task.path, arr.join('\n'), { commitMsg: `bujo: context @${nextCtx || 'none'}` });
+    if (res && res.ok) {
+      showToast(nextCtx ? `@${nextCtx} 영역으로 이동됨` : '영역 태그 해제됨');
+      renderCanvas();
+    }
+  });
+}
+
+function bindContextDragHandles(rootEl) {
+  if (!rootEl) return;
+  const ghostEl = document.getElementById('ctxTouchGhost');
+  rootEl.querySelectorAll('.glyph[data-drag-line]').forEach(el => {
+    const readTask = () => ({
+      path: el.dataset.dragPath || currentPath,
+      lineIndex: Number(el.dataset.dragLine),
+      fromCtx: el.dataset.dragCtx || ''
+    });
+
+    el.addEventListener('dragstart', e => {
+      const task = readTask();
+      dragTaskState = task;
+      e.dataTransfer.effectAllowed = 'move';
+      try { e.dataTransfer.setData('text/plain', JSON.stringify(task)); } catch {}
+      const rowEl = el.closest('.item, .ctx-row');
+      if (rowEl) {
+        rowEl.classList.add('is-dragging');
+        try { e.dataTransfer.setDragImage?.(rowEl, 18, 16); } catch {}
+      }
+      document.body.classList.add('ctx-dragging');
+    });
+    el.addEventListener('dragend', () => {
+      lastDragEndedAt = Date.now();
+      dragTaskState = null;
+      document.body.classList.remove('ctx-dragging');
+      document.querySelectorAll('.is-dragging').forEach(r => r.classList.remove('is-dragging'));
+      clearDragHighlights();
+    });
+
+    // Touch drag (tap = toggle, hold/swipe horizontally = move context)
+    let touchActive = false, touchDragging = false, holdTimer = null, startX = 0, startY = 0, activeDropZone = null;
+
+    const beginTouchDrag = (cx, cy) => {
+      if (touchDragging) return;
+      touchDragging = true;
+      dragTaskState = readTask();
+      const rowEl = el.closest('.item, .ctx-row');
+      if (rowEl) rowEl.classList.add('is-dragging');
+      document.body.classList.add('ctx-dragging');
+      try { navigator.vibrate?.(14); } catch {}
+      if (ghostEl) {
+        const textEl = rowEl?.querySelector('.item-text, .ctx-row-text');
+        ghostEl.textContent = (textEl ? textEl.textContent.trim() : '항목 이동').slice(0, 44);
+        ghostEl.style.left = `${cx}px`;
+        ghostEl.style.top = `${cy}px`;
+        ghostEl.classList.add('show');
+      }
+    };
+
+    const cleanupTouch = () => {
+      clearTimeout(holdTimer); holdTimer = null;
+      touchActive = false; touchDragging = false; activeDropZone = null; dragTaskState = null;
+      document.body.classList.remove('ctx-dragging');
+      document.querySelectorAll('.is-dragging').forEach(r => r.classList.remove('is-dragging'));
+      clearDragHighlights();
+      ghostEl?.classList.remove('show');
+    };
+
+    el.addEventListener('touchstart', e => {
+      if (e.touches.length !== 1) return;
+      const t = e.touches[0];
+      touchActive = true; touchDragging = false; activeDropZone = null;
+      startX = t.clientX; startY = t.clientY;
+      holdTimer = setTimeout(() => { if (touchActive && !touchDragging) beginTouchDrag(startX, startY); }, 360);
+    }, { passive: true });
+
+    el.addEventListener('touchmove', e => {
+      if (!touchActive || e.touches.length !== 1) return;
+      const t = e.touches[0];
+      const dx = t.clientX - startX, dy = t.clientY - startY;
+      if (!touchDragging) {
+        if (Math.abs(dy) > 10 && Math.abs(dy) >= Math.abs(dx)) { clearTimeout(holdTimer); touchActive = false; return; }
+        if (Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy) * 1.25) { clearTimeout(holdTimer); beginTouchDrag(t.clientX, t.clientY); }
+        else return;
+      }
+      e.preventDefault();
+      if (ghostEl) { ghostEl.style.left = `${t.clientX}px`; ghostEl.style.top = `${t.clientY}px`; }
+      const hits = document.elementsFromPoint(t.clientX, t.clientY);
+      let zone = null;
+      for (const h of hits) {
+        if (h === ghostEl || ghostEl?.contains(h)) continue;
+        const z = h.closest('[data-ctx-drop]');
+        if (z) { zone = z; break; }
+      }
+      if (zone !== activeDropZone) {
+        clearDragHighlights();
+        activeDropZone = zone;
+        zone?.classList.add('drag-over');
+      }
+    }, { passive: false });
+
+    el.addEventListener('touchend', async e => {
+      if (!touchActive) return;
+      if (touchDragging) {
+        e.preventDefault();
+        const task = dragTaskState, zone = activeDropZone;
+        lastDragEndedAt = Date.now();
+        cleanupTouch();
+        if (task && zone) await moveTaskToContext(task, zone.dataset.ctxDrop || '');
+      } else {
+        clearTimeout(holdTimer); touchActive = false;
+      }
+    }, { passive: false });
+
+    el.addEventListener('touchcancel', () => {
+      if (touchDragging) lastDragEndedAt = Date.now();
+      cleanupTouch();
+    });
+  });
+}
+
+function bindContextDropZones(rootEl) {
+  if (!rootEl) return;
+  rootEl.querySelectorAll('[data-ctx-drop]').forEach(zone => {
+    if (zone.dataset.ctxDropBound === '1') return;
+    zone.dataset.ctxDropBound = '1';
+    zone.addEventListener('dragover', e => {
+      if (!dragTaskState) return;
+      e.preventDefault(); e.stopPropagation();
+      e.dataTransfer.dropEffect = 'move';
+      if (!zone.classList.contains('drag-over')) { clearDragHighlights(); zone.classList.add('drag-over'); }
+    });
+    zone.addEventListener('dragleave', e => {
+      if (dragTaskState && !zone.contains(e.relatedTarget)) zone.classList.remove('drag-over');
+    });
+    zone.addEventListener('drop', async e => {
+      e.preventDefault(); e.stopPropagation();
+      let task = dragTaskState;
+      if (!task) { try { task = JSON.parse(e.dataTransfer.getData('text/plain')); } catch {} }
+      const targetCtx = zone.dataset.ctxDrop || '';
+      lastDragEndedAt = Date.now();
+      dragTaskState = null;
+      document.body.classList.remove('ctx-dragging');
+      document.querySelectorAll('.is-dragging').forEach(r => r.classList.remove('is-dragging'));
+      clearDragHighlights();
+      if (task) await moveTaskToContext(task, targetCtx);
+    });
+  });
+}
+
+function bindContextPopovers(container, onSelectContext) {
+  container.querySelectorAll('[data-open-ctx]').forEach(btn => {
+    btn.addEventListener('click', e => {
+      e.stopPropagation();
+      const wrap = btn.closest('.ctx-chip-wrap');
+      if (!wrap) return;
+      const willOpen = !wrap.classList.contains('open');
+      document.querySelectorAll('.ctx-chip-wrap.open').forEach(w => w.classList.remove('open'));
+      if (willOpen) {
+        wrap.classList.add('open');
+        clampPopover(wrap.querySelector('.ctx-pop'));
+      }
+    });
+  });
+  container.querySelectorAll('.ctx-pop').forEach(pop => {
+    pop.addEventListener('click', e => e.stopPropagation());
+    pop.addEventListener('dblclick', e => e.stopPropagation());
+  });
+  container.querySelectorAll('[data-set-ctx]').forEach(opt => {
+    opt.addEventListener('click', async e => {
+      e.stopPropagation();
+      const wrap = opt.closest('.ctx-chip-wrap');
+      if (!wrap) return;
+      wrap.classList.remove('open');
+      await onSelectContext(wrap.dataset.ctxPath || currentPath, Number(wrap.dataset.ctxLine), opt.dataset.setCtx);
+    });
+  });
+}
+
+// ============================================================
+// Core BuJo Operations (Single Source of Truth!)
+// ============================================================
+async function autoTagScope(scopePath = '') {
+  if (!vault) return 0;
+  const byFile = new Map();
+  for (const t of vault.contextTasks) {
+    if (t.context || !t.suggested) continue;
+    if (scopePath && t.path !== scopePath) continue;
+    if (!byFile.has(t.path)) byFile.set(t.path, []);
+    byFile.get(t.path).push(t);
+  }
+  let count = 0;
+  for (const [rel, items] of byFile.entries()) {
+    await withFileLock(rel, async () => {
+      const raw = storage.filesMap.get(rel);
+      if (typeof raw !== 'string') return;
+      const arr = raw.split(/\r?\n/);
+      for (const it of items) {
+        if (it.lineIndex >= 0 && it.lineIndex < arr.length) {
+          arr[it.lineIndex] = setLineContextTag(arr[it.lineIndex], it.suggested);
+          count++;
+        }
+      }
+      await persistFile(rel, arr.join('\n'), { commitMsg: 'bujo: auto-tag contexts' });
+    });
+  }
+  return count;
+}
+
+async function appendEntryToFile(targetPath, entryLines, { secRegex = /^할\s*일$/, fallbackHeading = '## 할 일', createTemplateFn = null } = {}) {
+  return withFileLock(targetPath, async () => {
+    let content = storage.filesMap.get(targetPath);
+    let created = false;
+    if (typeof content !== 'string') {
+      if (!createTemplateFn) return { ok: false, error: '대상 파일을 찾을 수 없습니다.' };
+      content = createTemplateFn();
+      created = true;
+    }
+    const lines = content.split(/\r?\n/);
+    insertBlockIntoSection(lines, secRegex, entryLines, fallbackHeading);
+    const res = await persistFile(targetPath, lines.join('\n'), { commitMsg: `bujo: add item to ${baseName(targetPath)}` });
+    return Object.assign({}, res, { created, path: targetPath });
+  });
+}
+
+async function moveInboxItemToDaily(srcPath, lineIndex, targetDate) {
+  return withFileLock(srcPath, async () => {
+    const srcContent = storage.filesMap.get(srcPath);
+    if (typeof srcContent !== 'string') return;
+    const srcLines = srcContent.split(/\r?\n/);
+    if (lineIndex < 0 || lineIndex >= srcLines.length) return;
+    const block = extractBulletBlock(srcLines, lineIndex);
+    let head = block[0].replace(/^(\s*)- \[ \]\s*•\s*/, '$1- [ ] ');
+    let secRe = /^할\s*일$/, secHead = '## 할 일';
+    if (/^\s*-\s*(?:`–`|–)\s*/.test(head)) { secRe = /^메모(?:\s*·\s*회고)?$/; secHead = '## 메모 · 회고'; }
+    else if (!/^\s*-\s*(?:\[[ xX~]\]|`○`|○|`<`|`>`|`\*`|\*)/.test(head)) {
+      head = head.replace(/^(\s*)-\s+/, '$1- [ ] ');
+    }
+    block[0] = head;
+
+    const targetRel = `bujo/daily/${targetDate}.md`;
+    const addRes = await appendEntryToFile(targetRel, block, {
+      secRegex: secRe, fallbackHeading: secHead,
+      createTemplateFn: () => newDailyTemplate(targetDate)
+    });
+    if (!addRes || !addRes.ok) return;
+
+    srcLines.splice(lineIndex, block.length);
+    if (lineIndex > 0 && lineIndex < srcLines.length && srcLines[lineIndex - 1].trim() === '' && srcLines[lineIndex].trim() === '') {
+      srcLines.splice(lineIndex, 1);
+    }
+    const rmRes = await persistFile(srcPath, srcLines.join('\n'), { commitMsg: `bujo: move inbox item to ${targetDate}` });
+    if (!rmRes || !rmRes.ok) {
+      showToast(`${targetDate}에는 추가됐으나 원본 인박스 정리에 실패했습니다. 중복 여부를 확인해 주세요.`);
+      return;
+    }
+    if (currentPath === srcPath) renderCanvas();
+    showToast(`${targetDate} 데일리로 이동됨`, '열기', () => openFile(targetRel));
+  });
+}
+
+async function moveInboxItemToCollection(srcPath, lineIndex, colPath) {
+  return withFileLock(srcPath, async () => {
+    const srcContent = storage.filesMap.get(srcPath);
+    if (typeof srcContent !== 'string') return;
+    const srcLines = srcContent.split(/\r?\n/);
+    if (lineIndex < 0 || lineIndex >= srcLines.length) return;
+    const block = extractBulletBlock(srcLines, lineIndex);
+
+    const putRes = await withFileLock(colPath, async () => {
+      const colContent = storage.filesMap.get(colPath);
+      if (typeof colContent !== 'string') return { ok: false };
+      const colLines = colContent.split(/\r?\n/);
+      // Insert into first H2 section of collection
+      const firstH2 = colLines.find(l => /^##\s+/.test(l));
+      const secRe = firstH2 ? new RegExp('^' + firstH2.slice(3).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$') : /^항목$/;
+      insertBlockIntoSection(colLines, secRe, block, '## 항목');
+      return persistFile(colPath, colLines.join('\n'), { commitMsg: `bujo: move inbox item to ${baseName(colPath)}` });
+    });
+    if (!putRes || !putRes.ok) return;
+
+    srcLines.splice(lineIndex, block.length);
+    if (lineIndex > 0 && lineIndex < srcLines.length && srcLines[lineIndex - 1].trim() === '' && srcLines[lineIndex].trim() === '') {
+      srcLines.splice(lineIndex, 1);
+    }
+    const rmRes = await persistFile(srcPath, srcLines.join('\n'), { commitMsg: 'bujo: remove moved inbox item' });
+    if (!rmRes || !rmRes.ok) {
+      showToast('컬렉션에는 추가됐으나 원본 인박스 정리에 실패했습니다. 중복 여부를 확인해 주세요.');
+      return;
+    }
+    if (currentPath === srcPath) renderCanvas();
+    const colTitle = storage.metaMap.get(colPath)?.title || baseName(colPath);
+    showToast(`'${colTitle}' 컬렉션으로 이동됨`, '열기', () => openFile(colPath));
+  });
+}
+
+// ============================================================
+// Image Upload Helper (Auto WebP Resize + EXIF Strip)
+// ============================================================
+async function uploadAndFormatImage(file, targetMdPath, caption = '') {
+  const compressed = await compressImage(file, { maxWidth: 1400, quality: 0.82 });
+  const filename = generateAssetFilename(compressed.ext);
+  const ym = (storage.lastTreeInfo.today || todayStr()).slice(0, 7);
+  const up = await storage.uploadAsset({
+    base64: compressed.base64,
+    filename,
+    dir: `bujo/assets/${ym}`
+  });
+  if (!up || !up.ok) throw new Error(up?.error || '이미지 업로드 실패');
+  const relHref = relativeAssetHref(targetMdPath, up.path);
+  const kb = Math.max(1, Math.round(compressed.size / 1024));
+  const alt = caption.replace(/[\[\]]/g, '').trim();
+  return { markdown: `![${alt}](${relHref})`, relHref, repoPath: up.path, kb, ext: compressed.ext };
+}
+
+function triggerFilePicker(onFiles) {
+  pendingImageHandler = onFiles;
+  const inp = document.getElementById('hiddenImageInput');
+  inp.value = '';
+  inp.click();
+}
+
+document.getElementById('hiddenImageInput').addEventListener('change', async e => {
+  const files = Array.from(e.target.files || []);
+  const fn = pendingImageHandler;
+  pendingImageHandler = null;
+  if (fn && files.length) await fn(files);
+});
+
+// ============================================================
+// Render: Contexts View
+// ============================================================
+function renderContextsCanvas() {
+  const canvas = document.getElementById('canvas');
+  if (!vault) return;
+  const tasks = vault.contextTasks;
+  const counts = vault.contextCounts;
+  const defCtx = storage.lastTreeInfo.defaultContext || '';
+  const pcName = storage.lastTreeInfo.computerName || '';
+
+  document.getElementById('statChars').textContent = `미완료 ${tasks.length}개`;
+  document.getElementById('statTasks').textContent = defCtx ? `현재 기기: @${defCtx}` : '영역별 보기';
+
+  const subtitle = pcName && defCtx
+    ? `현재 <strong>${escapeHtml(pcName)}</strong> · <strong>@${escapeHtml(defCtx)}</strong> 우선 표시 · 데일리·인박스·월간·태그된 컬렉션 통합`
+    : `데일리·인박스·월간·태그된 컬렉션의 미완료 할 일을 영역별로 묶어 봅니다.`;
+
+  const filterKeys = ['all', ...getOrderedContextKeys(defCtx, true)];
+  const filterBar = filterKeys.map(k => {
+    const cnt = k === 'all' ? counts.total : (counts[k] || 0);
+    if (k === '미분류' && cnt === 0 && activeContextFilter !== '미분류') return '';
+    const act = activeContextFilter === k ? ' active' : '';
+    const def = CONTEXT_MAP[k];
+    const dot = def ? `<span class="nav-ctx-dot" style="background:${def.dot};margin-right:0"></span>` : '';
+    const toneCls = def ? ` ctx-tone ${def.cls}` : '';
+    const dropAttr = k !== 'all' ? ` data-ctx-drop="${k === '미분류' ? '' : k}"` : '';
+    const label = k === 'all' ? '전체' : (def ? formatAtLabelHtml(def.key, def.cls) : '미분류');
+    return `<button type="button" class="ctx-pill${toneCls}${act}" data-ctx-filter="${k}"${dropAttr}>${dot}${label} <span style="opacity:0.65">${cnt}</span></button>`;
+  }).join('');
+
+  const unassignedCnt = counts['미분류'] || 0;
+  const autoTagBtn = unassignedCnt > 0
+    ? `<button type="button" class="ctx-pill auto-btn" id="btnAutoTagAll">✦ 미분류 ${unassignedCnt}건 자동 분류</button>`
+    : '';
+
+  const buckets = activeContextFilter === 'all' ? getOrderedContextKeys(defCtx, true) : [activeContextFilter];
+  let cardsHtml = '';
+
+  for (const key of buckets) {
+    const list = tasks.filter(t => (t.context || '미분류') === key);
+    if (key === '미분류' && list.length === 0 && activeContextFilter === 'all') continue;
+    const def = CONTEXT_MAP[key];
+    const isHere = defCtx && defCtx === key;
+    const dot = def ? def.dot : 'var(--bw-syntax)';
+    const title = def ? formatAtLabelHtml(def.key, def.cls) : '미분류';
+    const desc = def ? def.desc : '영역이 아직 지정되지 않은 항목';
+    const hereTag = isHere ? `<span class="nav-here">여기</span>` : '';
+
+    const rowsHtml = list.length ? list.map(t => {
+      const glyph = t.priority ? '*' : '•';
+      const glyphCls = t.priority ? 'priority' : '';
+      const srcLabel = t.sourceGroup === 'daily' ? t.sourceName : t.sourceTitle;
+      const chipHtml = buildContextChipHtml(t.context, t.lineIndex, t.suggested, t.path);
+      return (
+        `<div class="ctx-row">` +
+          `<span class="glyph ctx-draggable ${glyphCls}" draggable="true" data-drag-path="${escapeAttr(t.path)}" data-drag-line="${t.lineIndex}" data-drag-ctx="${escapeAttr(t.context || '')}" data-ctx-toggle-path="${escapeAttr(t.path)}" data-ctx-toggle-line="${t.lineIndex}" title="클릭: 완료 처리 · 드래그: 영역 이동">${glyph}</span>` +
+          `<div class="ctx-row-main">` +
+            `<div class="ctx-row-text">${renderInline(t.cleanText, { currentPath: t.path, isGithubMode: IS_GITHUB_MODE })}</div>` +
+            `<div class="ctx-row-meta">` +
+              `<button type="button" class="ctx-src-link" data-jump-file="${escapeAttr(t.path)}">${escapeHtml(srcLabel)}</button>` +
+              (!t.context && t.suggested ? `<span>추천: @${escapeHtml(t.suggested)}</span>` : '') +
+            `</div>` +
+          `</div>` +
+          chipHtml +
+        `</div>`
+      );
+    }).join('') : `<div class="ctx-empty">할 일이 없습니다.</div>`;
+
+    const quickAdd = def
+      ? `<div class="ctx-quick-add"><span style="color:${dot};font-weight:600">+</span><input data-ctx-add="${key}" placeholder="${def.label} 할 일 추가 후 Enter (오늘 데일리에 저장)..." /></div>`
+      : '';
+
+    cardsHtml +=
+      `<div class="ctx-card${isHere ? ' is-here' : ''}${def ? ` ctx-tone ${def.cls}` : ''}" data-ctx-drop="${def ? key : ''}">` +
+        `<div class="ctx-card-head">` +
+          `<span class="ctx-card-title"><span class="nav-ctx-dot" style="background:${dot};margin-right:0"></span>${title}${hereTag}<span class="ctx-card-desc">${escapeHtml(desc)}</span></span>` +
+          `<span class="nav-badge">${list.length}</span>` +
+        `</div>` +
+        rowsHtml + quickAdd +
+      `</div>`;
+  }
+
+  canvas.innerHTML =
+    `<div class="blk focused">` +
+      `<h1 class="h1"><span class="hash">#</span>영역별 할 일</h1>` +
+      `<p class="p doc-subtitle">${subtitle}</p>` +
+      `<div class="ctx-bar">${filterBar}${autoTagBtn}</div>` +
+    `</div>` + cardsHtml;
+
+  canvas.querySelectorAll('[data-ctx-filter]').forEach(btn => {
+    btn.addEventListener('click', () => openContextsView(btn.dataset.ctxFilter));
+  });
+  document.getElementById('btnAutoTagAll')?.addEventListener('click', async () => {
+    const n = await autoTagScope('');
+    showToast(`${n}개 항목을 영역별로 자동 분류했습니다.`);
+    renderContextsCanvas();
+  });
+  canvas.querySelectorAll('[data-jump-file]').forEach(btn => {
+    btn.addEventListener('click', e => { e.stopPropagation(); openFile(btn.dataset.jumpFile); });
+  });
+  canvas.querySelectorAll('[data-ctx-toggle-path]').forEach(el => {
+    el.addEventListener('click', async e => {
+      e.stopPropagation();
+      if (Date.now() - lastDragEndedAt < 250) return;
+      const p = el.dataset.ctxTogglePath;
+      const idx = Number(el.dataset.ctxToggleLine);
+      await withFileLock(p, async () => {
+        const raw = storage.filesMap.get(p);
+        if (typeof raw !== 'string') return;
+        const next = setBulletStatusAndMove(raw.split(/\r?\n/), idx);
+        if (next) {
+          const r = await persistFile(p, next.join('\n'), { commitMsg: 'bujo: toggle task' });
+          if (r.ok) { showToast('완료 처리되었습니다.'); renderContextsCanvas(); }
+        }
+      });
+    });
+  });
+
+  bindContextDragHandles(canvas);
+  bindContextDropZones(canvas);
+  bindContextPopovers(canvas, async (taskPath, lineIdx, newCtx) => {
+    await moveTaskToContext({ path: taskPath, lineIndex: lineIdx, fromCtx: '__force__' }, newCtx);
+  });
+
+  canvas.querySelectorAll('[data-ctx-add]').forEach(inp => {
+    inp.addEventListener('keydown', async e => {
+      if (e.key === 'Enter' && inp.value.trim()) {
+        const ctxKey = inp.dataset.ctxAdd;
+        const today = storage.lastTreeInfo.today || todayStr();
+        const line = setLineContextTag(`- [ ] ${inp.value.trim()}`, ctxKey);
+        const r = await appendEntryToFile(`bujo/daily/${today}.md`, [line], {
+          secRegex: /^할\s*일$/, fallbackHeading: '## 할 일',
+          createTemplateFn: () => newDailyTemplate(today)
+        });
+        if (r.ok) {
+          inp.value = '';
+          showToast(`오늘 데일리에 @${ctxKey} 항목 추가됨`);
+          renderContextsCanvas();
+        }
+      }
+    });
+  });
+}
+
+// ============================================================
+// Render: Document Canvas (Markdown + BuJo + Grouping + Media)
+// ============================================================
+function updateStats() {
+  document.getElementById('statChars').textContent = `${currentContent.length}자`;
+  const lines = currentContent.split(/\r?\n/);
+  let tot = 0, done = 0;
+  for (const l of lines) {
+    // Exclude canceled (~), migrated (>), and scheduled (<) from completion denominator
+    const b = parseBulletLine(l);
+    if (!b) continue;
+    if (b.kind === 'todo' || b.kind === 'priority' || b.kind === 'done') {
+      tot++;
+      if (b.kind === 'done') done++;
+    }
+  }
+  document.getElementById('statTasks').textContent = `${done}/${tot} 완료`;
+}
+
+function renderCanvas() {
+  if (viewMode === 'contexts') { renderContextsCanvas(); return; }
+  const canvas = document.getElementById('canvas');
+  updateStats();
+
+  if (rawMode) {
+    canvas.innerHTML = `<textarea class="raw-editor" id="rawArea" ${currentReadonly ? 'readonly' : ''} spellcheck="false"></textarea>`;
+    const ta = document.getElementById('rawArea');
+    ta.value = currentContent;
+    ta.addEventListener('input', () => { scheduleSave(ta.value); updateStats(); });
+    ta.addEventListener('keydown', async e => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        await saveNow(ta.value);
+      }
+    });
+    return;
+  }
+
+  const inlineOpts = { currentPath, isGithubMode: IS_GITHUB_MODE };
+  const lines = currentContent.split(/\r?\n/);
+  const docTitleText = (lines.find(l => l.startsWith('# ')) || '').replace(/^#\s+/, '').trim();
+  const today = storage.lastTreeInfo.today || todayStr();
+  const defCtx = storage.lastTreeInfo.defaultContext || '';
+  let html = '';
+  let bIdx = 0;
+  const wrapBlk = (inner) => `<div class="blk ${bIdx === focusedBlk ? 'focused' : ''}" data-bidx="${bIdx++}">${inner}</div>`;
+
+  // Contextual top banners (Migration prompt on today's daily / Inbox cleanup on inbox docs)
+  if (currentPath === `bujo/daily/${today}.md` && vault && vault.migrationTasks.length > 0) {
+    html +=
+      `<div class="doc-banner amber">` +
+        `<span>이전 데일리 로그에 미완료 항목 <strong>${vault.migrationTasks.length}건</strong>이 남아 있습니다.</span>` +
+        `<button type="button" id="btnBannerMigrate">⇄ 이월 리뷰 열기</button>` +
+      `</div>`;
+  } else if (!currentReadonly && /^bujo\/inbox\/.+\.md$/i.test(currentPath)) {
+    const openCnt = storage.metaMap.get(currentPath)?.openCount || 0;
+    html +=
+      `<div class="doc-banner">` +
+        `<span>인박스 노트 · 미처리 항목 <strong>${openCnt}건</strong></span>` +
+        `<button type="button" class="danger" id="btnArchiveInbox">🗑 이 인박스 파일 정리(삭제)</button>` +
+      `</div>`;
+  }
+
+  let i = 0, lastH2Idx = -1, prevWasH1 = false;
+
+  const fm = parseFrontmatter(lines);
+  if (fm) {
+    html += wrapBlk(renderFrontmatterHtml(fm));
+    i = fm.endIdx + 1;
+  }
+
+  const addQuickAddAt = (insertLineIdx) => {
+    if (currentReadonly) return '';
+    return wrapBlk(
+      `<div class="add-row" data-insert="${insertLineIdx}">` +
+        `<button type="button" class="sym-pick" data-sym="todo" title="기호 변경 (• / * / ○ / –)">•</button>` +
+        `<button type="button" class="ctx-add-pick" data-add-ctx="auto" title="영역 지정 (클릭해 전환)">자동</button>` +
+        `<input class="add-input" placeholder="새 항목 또는 URL 붙여넣기 후 Enter..." />` +
+        `<button type="button" class="add-tool-btn" data-row-link="1" title="스마트 링크/유튜브 추가">🔗</button>` +
+        `<button type="button" class="add-tool-btn" data-row-img="1" title="이미지 첨부 (자동 WebP 압축)">🖼️</button>` +
+      `</div>`
+    );
+  };
+
+  const renderBulletItemHtml = (lineIdx, b) => {
+    const pad = Math.min(b.indent.length * 10, 40);
+    const stateCls = b.kind === 'done' ? 'done' : (b.kind === 'canceled' ? 'canceled' : '');
+    const isTaskKind = b.kind === 'todo' || b.kind === 'priority' || b.kind === 'done' || b.kind === 'canceled' || b.kind === 'migrated' || b.kind === 'scheduled';
+    const ctxTag = isTaskKind ? extractContextTag(b.text) : '';
+    const displayRaw = (!currentReadonly && ctxTag) ? stripContextTag(b.text) : b.text;
+    const prioPrefix = (b.kind === 'done' && b.priority) ? `<span class="prio-star" title="중요 항목">*</span>` : '';
+    const emptyPlaceholder = displayRaw.trim()
+      ? prioPrefix + renderInline(displayRaw, inlineOpts)
+      : `<span style="color:var(--bw-syntax)">(더블클릭해 작성)</span>`;
+    const previews = displayRaw.trim() ? buildPreviewListHtml(displayRaw, false) : '';
+    const suggested = isTaskKind && !ctxTag && displayRaw.trim() ? guessContextTag(displayRaw, docTitleText) : '';
+    const ctxChipHtml = (!currentReadonly && isTaskKind && displayRaw.trim())
+      ? buildContextChipHtml(ctxTag, lineIdx, suggested, currentPath)
+      : '';
+
+    const microHtml = (!currentReadonly && (b.kind === 'todo' || b.kind === 'priority') && displayRaw.trim())
+      ? `<span class="item-micro"><button type="button" class="micro-btn" data-cancel-line="${lineIdx}" title="의식적 취소 (~)">~ 취소</button></span>`
+      : '';
+
+    let triageHtml = '';
+    if (!currentReadonly && currentPath.startsWith('bujo/inbox/') && b.kind !== 'done' && b.kind !== 'canceled' && b.text.trim() && !/^작성일\s*:/.test(b.text.trim())) {
+      const dToday = today;
+      const dTomorrow = addDaysStr(today, 1);
+      const dNextWk = nextMondayStr(today);
+      const colOpts = (vault?.collections || []).map(c =>
+        `<button type="button" data-move-col="${escapeAttr(c.path)}">${escapeHtml(c.title)}</button>`
+      ).join('') || `<div style="padding:4px 8px;font-size:11px;color:var(--bw-syntax)">컬렉션 없음</div>`;
+
+      triageHtml =
+        `<span class="triage-wrap" data-move-line="${lineIdx}">` +
+          `<button type="button" class="triage-btn" data-move-date="${dToday}" title="${dToday}">오늘</button>` +
+          `<button type="button" class="triage-btn" data-move-date="${dTomorrow}" title="${dTomorrow}">내일</button>` +
+          `<button type="button" class="triage-btn" data-move-date="${dNextWk}" title="${dNextWk}">다음 주</button>` +
+          `<button type="button" class="triage-btn" data-open-picker="1" title="특정 날짜로 이동">날짜</button>` +
+          `<button type="button" class="triage-btn" data-open-col="1" title="컬렉션으로 이동">컬렉션</button>` +
+          `<span class="date-pop"><input type="date" value="${dTomorrow}" /><button type="button" class="go-btn">이동</button></span>` +
+          `<span class="col-pop">${colOpts}</span>` +
+        `</span>`;
+    }
+
+    const canDragCtx = !currentReadonly && isTaskKind && Boolean(displayRaw.trim());
+    const dragAttrs = canDragCtx
+      ? ` draggable="true" data-drag-path="${escapeAttr(currentPath)}" data-drag-line="${lineIdx}" data-drag-ctx="${escapeAttr(ctxTag)}"`
+      : '';
+    const glyphCls = `${b.cls}${canDragCtx ? ' ctx-draggable' : ''}`;
+    const glyphTitle = canDragCtx ? '클릭: 완료 전환 · 드래그: 영역 이동' : '클릭해 상태 전환';
+
+    return wrapBlk(
+      `<div class="item" style="margin-left:${pad - 8}px" data-line="${lineIdx}">` +
+        `<span class="glyph ${glyphCls}"${dragAttrs} data-toggle-line="${lineIdx}" title="${glyphTitle}">${b.glyph}</span>` +
+        `<span class="item-text ${stateCls}" data-edit-line="${lineIdx}">${emptyPlaceholder}</span>` +
+        ctxChipHtml + microHtml + triageHtml +
+      `</div>` + previews
+    );
+  };
+
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) { i++; continue; }
+
+    // Fenced code blocks (```lang ... ```)
+    if (/^```/.test(line.trim())) {
+      prevWasH1 = false;
+      const codeLines = [];
+      i++;
+      while (i < lines.length && !/^```/.test(lines[i].trim())) {
+        codeLines.push(lines[i]);
+        i++;
+      }
+      if (i < lines.length && /^```/.test(lines[i].trim())) i++;
+      html += wrapBlk(`<pre class="md-codeblock"><code>${escapeHtml(codeLines.join('\n'))}</code></pre>`);
+      continue;
+    }
+
+    if (/^-{3,}$/.test(line.trim())) {
+      prevWasH1 = false;
+      html += wrapBlk(`<hr class="md-hr" />`);
+      i++; continue;
+    }
+
+    if (line.trim().startsWith('|') && i + 1 < lines.length && lines[i + 1].trim().match(/^\|[\s:\-|]+\|$/)) {
+      prevWasH1 = false;
+      const headers = line.trim().slice(1, -1).split('|').map(c => c.trim());
+      let tbl = `<table class="md-tbl"><thead><tr>${headers.map(h => `<th>${renderInline(h, inlineOpts)}</th>`).join('')}</tr></thead><tbody>`;
+      i += 2;
+      while (i < lines.length && lines[i].trim().startsWith('|')) {
+        const cols = lines[i].trim().slice(1, -1).split('|').map(c => c.trim());
+        tbl += `<tr>${cols.map(c => `<td>${renderInline(c, inlineOpts)}</td>`).join('')}</tr>`;
+        i++;
+      }
+      tbl += `</tbody></table>`;
+      html += wrapBlk(tbl);
+      continue;
+    }
+
+    if (line.startsWith('# ')) {
+      prevWasH1 = true;
+      html += wrapBlk(`<h1 class="h1"><span class="hash">#</span>${renderInline(line.slice(2), inlineOpts)}</h1>`);
+      i++; continue;
+    }
+
+    if (line.startsWith('## ')) {
+      prevWasH1 = false;
+      if (lastH2Idx >= 0) html += addQuickAddAt(i);
+      lastH2Idx = i;
+      const h2Title = line.slice(3).trim();
+      html += wrapBlk(`<h2 class="h2"><span class="hash">##</span>${renderInline(line.slice(3), inlineOpts)}</h2>`);
+      i++;
+
+      // Context grouping for "## 할 일" / "## 이달의 할 일" (now supports indented child items!)
+      if (/^(?:이달의\s+)?할\s*일$/.test(h2Title)) {
+        const secStart = i;
+        let secEnd = i;
+        while (secEnd < lines.length && !/^#{1,3}\s+/.test(lines[secEnd])) secEnd++;
+
+        const todoEntries = [];
+        let onlyBullets = true;
+        for (let k = secStart; k < secEnd; k++) {
+          if (!lines[k].trim()) continue;
+          const pb = parseBulletLine(lines[k]);
+          if (!pb) { onlyBullets = false; break; }
+          if (pb.indent.length > 0 && todoEntries.length > 0) {
+            todoEntries[todoEntries.length - 1].children.push({ idx: k, b: pb });
+          } else {
+            todoEntries.push({ idx: k, b: pb, ctx: extractContextTag(pb.text), children: [] });
+          }
+        }
+
+        const nonEmpty = todoEntries.filter(e => e.b.text.trim());
+        const hasAnyTag = nonEmpty.some(e => e.ctx);
+        const untaggedCnt = nonEmpty.filter(e => !e.ctx && (e.b.kind === 'todo' || e.b.kind === 'priority')).length;
+
+        if (onlyBullets && nonEmpty.length > 0) {
+          const presentCounts = {};
+          nonEmpty.forEach(e => {
+            const k = e.ctx || '미분류';
+            presentCounts[k] = (presentCounts[k] || 0) + 1;
+          });
+          const barPills = [
+            `<button type="button" class="ctx-pill${docGroupByContext ? ' active' : ''}" data-toggle-doc-group="1">${docGroupByContext ? '영역별 묶기 ✓' : '영역별 묶기'}</button>`,
+            `<button type="button" class="ctx-pill${docContextFilter === 'all' ? ' active' : ''}" data-doc-ctx-filter="all">전체 ${nonEmpty.length}</button>`
+          ];
+          for (const k of getOrderedContextKeys(defCtx, true)) {
+            if (!presentCounts[k]) continue;
+            const def = CONTEXT_MAP[k];
+            const dot = def ? `<span class="nav-ctx-dot" style="background:${def.dot};margin-right:0"></span>` : '';
+            const toneCls = def ? ` ctx-tone ${def.cls}` : '';
+            const lbl = def ? formatAtLabelHtml(def.key, def.cls) : '미분류';
+            barPills.push(`<button type="button" class="ctx-pill${toneCls}${docContextFilter === k ? ' active' : ''}" data-doc-ctx-filter="${k}" data-ctx-drop="${def ? k : ''}">${dot}${lbl} ${presentCounts[k]}</button>`);
+          }
+          if (!currentReadonly && untaggedCnt > 0) {
+            barPills.push(`<button type="button" class="ctx-pill auto-btn" data-doc-auto-tag="1">✦ 자동 분류 (${untaggedCnt})</button>`);
+          }
+          html += wrapBlk(`<div class="ctx-bar">${barPills.join('')}</div>`);
+
+          const filtered = docContextFilter === 'all'
+            ? todoEntries
+            : todoEntries.filter(e => (e.ctx || '미분류') === docContextFilter);
+
+          const renderEntryWithChildren = (entry) => {
+            let out = renderBulletItemHtml(entry.idx, entry.b);
+            for (const ch of entry.children) out += renderBulletItemHtml(ch.idx, ch.b);
+            return out;
+          };
+
+          if (docGroupByContext && hasAnyTag) {
+            for (const k of getOrderedContextKeys(defCtx, true)) {
+              const grp = filtered.filter(e => e.b.text.trim() && (e.ctx || '미분류') === k);
+              if (!grp.length) continue;
+              const def = CONTEXT_MAP[k];
+              const dot = def ? def.dot : 'var(--bw-syntax)';
+              const toneCls = def ? ` ctx-tone ${def.cls}` : '';
+              const lbl = def ? formatAtLabelHtml(def.key, def.cls) : '미분류';
+              const here = defCtx === k ? `<span class="nav-here">여기</span>` : '';
+              let grpHtml = wrapBlk(`<div class="ctx-subhead${toneCls}"><span class="nav-ctx-dot" style="background:${dot};margin-right:0"></span><span>${lbl}</span>${here}<span class="cnt">${grp.length}</span></div>`);
+              for (const item of grp) grpHtml += renderEntryWithChildren(item);
+              html += `<div class="ctx-group-zone${toneCls}" data-ctx-drop="${def ? k : ''}">${grpHtml}</div>`;
+            }
+          } else {
+            for (const item of filtered) html += renderEntryWithChildren(item);
+          }
+          i = secEnd;
+          continue;
+        }
+      }
+      continue;
+    }
+
+    if (line.startsWith('### ')) {
+      prevWasH1 = false;
+      html += wrapBlk(`<h3 class="h3"><span class="hash">###</span>${renderInline(line.slice(4), inlineOpts)}</h3>`);
+      i++; continue;
+    }
+
+    const coMatch = line.match(/^>\s*\[!([a-zA-Z0-9_-]+)\]([+-])?(?:\s+(.*))?$/);
+    if (coMatch) {
+      prevWasH1 = false;
+      const bodyLines = [];
+      i++;
+      while (i < lines.length && (/^>(?:\s|$)/.test(lines[i]) || lines[i].trim() === '>')) {
+        bodyLines.push({ idx: i, text: lines[i].replace(/^>\s?/, '') });
+        i++;
+      }
+      html += wrapBlk(renderCalloutHtml(coMatch[1], coMatch[2] || '', coMatch[3] || '', bodyLines, { readonly: currentReadonly, inlineOpts }));
+      continue;
+    }
+
+    if (line.trim() === '>') { i++; continue; }
+    if (line.startsWith('> ')) {
+      prevWasH1 = false;
+      const canEdit = !currentReadonly && !line.includes('[목차]');
+      html += wrapBlk(`<div class="quote"${canEdit ? ` data-edit-quote="${i}" title="더블클릭해 인라인 수정" style="cursor:text"` : ''}>${renderInline(line.slice(2), inlineOpts)}</div>`);
+      i++; continue;
+    }
+
+    const b = parseBulletLine(line);
+    if (b) { prevWasH1 = false; html += renderBulletItemHtml(i, b); i++; continue; }
+
+    const subCls = prevWasH1 ? ' doc-subtitle' : '';
+    prevWasH1 = false;
+    html += wrapBlk(`<p class="p${subCls}"${!currentReadonly ? ` data-edit-para="${i}" title="더블클릭해 인라인 수정" style="cursor:text"` : ''}>${renderInline(line, inlineOpts)}</p>${buildPreviewListHtml(line, true)}`);
+    i++;
+  }
+
+  if (lastH2Idx >= 0) html += addQuickAddAt(lines.length);
+  canvas.innerHTML = html;
+
+  bindCanvasInteractions(canvas, docTitleText);
+  hydratePreviews();
+  hydrateGhAssets();
+}
+
+function bindCanvasInteractions(canvas, docTitleText) {
+  document.getElementById('btnBannerMigrate')?.addEventListener('click', () => openMigrateModal());
+  document.getElementById('btnArchiveInbox')?.addEventListener('click', async () => {
+    const ok = await openConfirmDialog({
+      title: '인박스 파일 정리',
+      message: `'${baseName(currentPath)}' 인박스 파일을 삭제(정리)할까요?`,
+      okText: '삭제',
+      danger: true
+    });
+    if (!ok) return;
+    const res = await storage.deleteInboxFile(currentPath);
+    if (res && res.ok) {
+      rebuildVaultAndNav();
+      showToast('인박스 파일이 정리되었습니다.');
+      const next = vault.inbox[0]?.path || vault.daily[0]?.path || vault.core[0]?.path;
+      if (next) await openFile(next);
+    } else {
+      showToast(res?.error || '삭제 실패');
+    }
+  });
+
+  canvas.querySelectorAll('[data-toggle-doc-group]').forEach(btn => {
+    btn.addEventListener('click', e => {
+      e.stopPropagation();
+      docGroupByContext = !docGroupByContext;
+      localStorage.setItem('bw_ctx_group', docGroupByContext ? '1' : '0');
+      renderCanvas();
+    });
+  });
+  canvas.querySelectorAll('[data-doc-ctx-filter]').forEach(btn => {
+    btn.addEventListener('click', e => {
+      e.stopPropagation();
+      docContextFilter = btn.dataset.docCtxFilter;
+      renderCanvas();
+    });
+  });
+  canvas.querySelectorAll('[data-doc-auto-tag]').forEach(btn => {
+    btn.addEventListener('click', async e => {
+      e.stopPropagation();
+      const n = await autoTagScope(currentPath);
+      showToast(`${n}개 항목을 자동 분류했습니다.`);
+      renderCanvas();
+    });
+  });
+
+  if (!currentReadonly) {
+    bindContextPopovers(canvas, async (_p, lineIdx, newCtx) => {
+      await moveTaskToContext({ path: currentPath, lineIndex: lineIdx, fromCtx: '__force__' }, newCtx);
+    });
+  }
+
+  canvas.querySelectorAll('[data-toggle-callout]').forEach(head => {
+    head.addEventListener('click', e => { e.stopPropagation(); head.closest('.callout')?.classList.toggle('collapsed'); });
+  });
+  canvas.querySelectorAll('.blk').forEach(el => {
+    el.addEventListener('click', () => {
+      focusedBlk = Number(el.dataset.bidx);
+      canvas.querySelectorAll('.blk').forEach(x => x.classList.remove('focused'));
+      el.classList.add('focused');
+    });
+  });
+  canvas.querySelectorAll('[data-lightbox-src]').forEach(img => {
+    img.addEventListener('click', e => { e.stopPropagation(); openLightbox(img.dataset.lightboxSrc, img.dataset.lightboxAlt || ''); });
+  });
+  canvas.querySelectorAll('.md-img-link, .md-link').forEach(a => a.addEventListener('click', e => e.stopPropagation()));
+  canvas.querySelectorAll('[data-nav-rel]').forEach(a => {
+    a.addEventListener('click', e => {
+      e.preventDefault();
+      openFile(resolveRelativePath(currentPath, a.dataset.navRel));
+    });
+  });
+
+  // Inbox triage (Daily + Collection)
+  canvas.querySelectorAll('.triage-wrap').forEach(wrap => {
+    const lineIdx = Number(wrap.dataset.moveLine);
+    wrap.addEventListener('click', e => e.stopPropagation());
+    wrap.addEventListener('dblclick', e => e.stopPropagation());
+    wrap.querySelectorAll('[data-move-date]').forEach(btn => {
+      btn.addEventListener('click', e => { e.stopPropagation(); moveInboxItemToDaily(currentPath, lineIdx, btn.dataset.moveDate); });
+    });
+    const pickBtn = wrap.querySelector('[data-open-picker]');
+    const colBtn = wrap.querySelector('[data-open-col]');
+    const dateInp = wrap.querySelector('.date-pop input[type="date"]');
+    const goBtn = wrap.querySelector('.date-pop .go-btn');
+    pickBtn?.addEventListener('click', e => {
+      e.stopPropagation();
+      const willOpen = !wrap.classList.contains('picker-open');
+      canvas.querySelectorAll('.triage-wrap.picker-open, .triage-wrap.col-open').forEach(w => w.classList.remove('picker-open', 'col-open'));
+      if (willOpen) {
+        wrap.classList.add('picker-open');
+        clampPopover(wrap.querySelector('.date-pop'));
+        dateInp?.focus();
+      }
+    });
+    goBtn?.addEventListener('click', e => {
+      e.stopPropagation(); wrap.classList.remove('picker-open');
+      if (dateInp?.value) moveInboxItemToDaily(currentPath, lineIdx, dateInp.value);
+    });
+    colBtn?.addEventListener('click', e => {
+      e.stopPropagation();
+      const willOpen = !wrap.classList.contains('col-open');
+      canvas.querySelectorAll('.triage-wrap.picker-open, .triage-wrap.col-open').forEach(w => w.classList.remove('picker-open', 'col-open'));
+      if (willOpen) {
+        wrap.classList.add('col-open');
+        clampPopover(wrap.querySelector('.col-pop'));
+      }
+    });
+    wrap.querySelectorAll('[data-move-col]').forEach(btn => {
+      btn.addEventListener('click', e => {
+        e.stopPropagation(); wrap.classList.remove('col-open');
+        moveInboxItemToCollection(currentPath, lineIdx, btn.dataset.moveCol);
+      });
+    });
+  });
+
+  if (currentReadonly) return;
+
+  bindContextDragHandles(canvas);
+  bindContextDropZones(canvas);
+
+  // Toggle status
+  canvas.querySelectorAll('[data-toggle-line]').forEach(el => {
+    el.addEventListener('click', async e => {
+      e.stopPropagation();
+      if (Date.now() - lastDragEndedAt < 250) return;
+      const idx = Number(el.dataset.toggleLine);
+      const next = setBulletStatusAndMove(currentContent.split(/\r?\n/), idx);
+      if (next) { await saveNow(next.join('\n'), 'bujo: toggle status'); renderCanvas(); }
+    });
+  });
+
+  // Cancel (~) action
+  canvas.querySelectorAll('[data-cancel-line]').forEach(btn => {
+    btn.addEventListener('click', async e => {
+      e.stopPropagation();
+      const idx = Number(btn.dataset.cancelLine);
+      const next = setBulletStatusAndMove(currentContent.split(/\r?\n/), idx, 'canceled');
+      if (next) { await saveNow(next.join('\n'), 'bujo: cancel task'); renderCanvas(); showToast('항목을 취소(~) 처리했습니다.'); }
+    });
+  });
+
+  // Inline edits (bullet / paragraph / quote — skip no-op saves)
+  canvas.querySelectorAll('[data-edit-line]').forEach(el => {
+    const startEdit = e => {
+      e.stopPropagation();
+      const idx = Number(el.dataset.editLine);
+      const arr = currentContent.split(/\r?\n/);
+      const b = parseBulletLine(arr[idx]);
+      if (!b) return;
+      const inp = document.createElement('input');
+      inp.className = 'inline-edit';
+      inp.value = b.text;
+      el.replaceWith(inp);
+      inp.focus(); inp.select();
+      let saved = false;
+      const commit = async () => {
+        if (saved) return; saved = true;
+        const nextLine = formatBulletLine(b, { text: inp.value });
+        if (nextLine === arr[idx]) { renderCanvas(); return; }
+        arr[idx] = nextLine;
+        await saveNow(arr.join('\n'));
+        renderCanvas();
+      };
+      inp.addEventListener('keydown', ev => { if (ev.key === 'Enter') commit(); if (ev.key === 'Escape') { saved = true; renderCanvas(); } });
+      inp.addEventListener('blur', commit);
+    };
+    el.addEventListener('dblclick', startEdit);
+    bindDoubleTap(el, startEdit);
+  });
+
+  canvas.querySelectorAll('[data-edit-para]').forEach(el => {
+    const startEdit = e => {
+      e.stopPropagation();
+      const idx = Number(el.dataset.editPara);
+      const arr = currentContent.split(/\r?\n/);
+      const ta = document.createElement('textarea');
+      ta.className = 'inline-edit'; ta.rows = 2; ta.style.width = '100%'; ta.value = arr[idx];
+      el.replaceWith(ta); ta.focus(); ta.select();
+      let saved = false;
+      const commit = async () => {
+        if (saved) return; saved = true;
+        const nextLine = ta.value.replace(/\r?\n/g, ' ');
+        if (nextLine === arr[idx]) { renderCanvas(); return; }
+        arr[idx] = nextLine;
+        await saveNow(arr.join('\n'));
+        renderCanvas();
+      };
+      ta.addEventListener('keydown', ev => { if (ev.key === 'Enter' && !ev.shiftKey) { ev.preventDefault(); commit(); } if (ev.key === 'Escape') { saved = true; renderCanvas(); } });
+      ta.addEventListener('blur', commit);
+    };
+    el.addEventListener('dblclick', startEdit);
+    bindDoubleTap(el, startEdit);
+  });
+
+  canvas.querySelectorAll('[data-edit-quote]').forEach(el => {
+    const startEdit = e => {
+      e.stopPropagation();
+      const idx = Number(el.dataset.editQuote);
+      const arr = currentContent.split(/\r?\n/);
+      const rawVal = arr[idx].replace(/^>\s?/, '');
+      const ta = document.createElement('textarea');
+      ta.className = 'inline-edit'; ta.rows = Math.max(2, Math.min(6, Math.ceil(rawVal.length / 46)));
+      ta.style.width = '100%'; ta.value = rawVal;
+      el.replaceWith(ta); ta.focus(); ta.select();
+      let saved = false;
+      const commit = async () => {
+        if (saved) return; saved = true;
+        const nextLine = '> ' + ta.value.replace(/\r?\n/g, ' ');
+        if (nextLine === arr[idx]) { renderCanvas(); return; }
+        arr[idx] = nextLine;
+        await saveNow(arr.join('\n'));
+        renderCanvas();
+      };
+      ta.addEventListener('keydown', ev => { if (ev.key === 'Enter' && !ev.shiftKey) { ev.preventDefault(); commit(); } if (ev.key === 'Escape') { saved = true; renderCanvas(); } });
+      ta.addEventListener('blur', commit);
+    };
+    el.addEventListener('dblclick', startEdit);
+    bindDoubleTap(el, startEdit);
+  });
+
+  // Quick Add rows (with smart URL conversion & 1-tap image upload)
+  const syms = [
+    { key: 'todo', glyph: '•', md: '- [ ] ' },
+    { key: 'priority', glyph: '*', md: '- [ ] * ' },
+    { key: 'event', glyph: '○', md: '- `○` ' },
+    { key: 'note', glyph: '–', md: '- `–` ' }
+  ];
+  const addCtxModes = [
+    { key: 'auto', label: '자동' },
+    { key: '직장', label: '@직장' },
+    { key: '집', label: '@집' },
+    { key: '외출', label: '@외출' },
+    { key: '어디서나', label: '@어디서나' },
+    { key: 'none', label: '없음' }
+  ];
+
+  canvas.querySelectorAll('.add-row').forEach(row => {
+    let sIdx = 0, cIdx = 0;
+    const btn = row.querySelector('.sym-pick');
+    const ctxBtn = row.querySelector('.ctx-add-pick');
+    const inp = row.querySelector('.add-input');
+    const linkBtn = row.querySelector('[data-row-link]');
+    const imgBtn = row.querySelector('[data-row-img]');
+
+    const insertAtRow = async (rawLine) => {
+      let insertAt = Number(row.dataset.insert);
+      const arr = currentContent.split(/\r?\n/);
+      while (insertAt > 0 && arr[insertAt - 1].trim() === '') insertAt--;
+      arr.splice(insertAt, 0, rawLine);
+      await saveNow(arr.join('\n'));
+      renderCanvas();
+    };
+
+    btn.addEventListener('click', e => {
+      e.stopPropagation();
+      sIdx = (sIdx + 1) % syms.length;
+      btn.textContent = syms[sIdx].glyph;
+      if (ctxBtn) ctxBtn.style.display = (syms[sIdx].key === 'todo' || syms[sIdx].key === 'priority') ? '' : 'none';
+    });
+
+    ctxBtn?.addEventListener('click', e => {
+      e.stopPropagation();
+      cIdx = (cIdx + 1) % addCtxModes.length;
+      const m = addCtxModes[cIdx];
+      const def = CONTEXT_MAP[m.key];
+      ctxBtn.className = 'ctx-add-pick' + (def ? ` ctx-tone ${def.cls}` : '');
+      ctxBtn.innerHTML = def ? `<span class="at-sigil">@</span>${escapeHtml(def.key)}` : escapeHtml(m.label);
+    });
+
+    linkBtn?.addEventListener('click', async e => {
+      e.stopPropagation();
+      const existing = inp.value.trim();
+      const raw = existing || await openPromptDialog({
+        title: '스마트 링크 추가',
+        message: '추가할 유튜브 또는 웹페이지 URL을 붙여넣으세요.',
+        placeholder: 'https://...',
+        okText: '변환'
+      });
+      if (!raw || !/^https?:\/\//i.test(raw.trim())) return;
+      showToast('링크 제목 조회 중...');
+      const resolved = await resolveSmartLink(raw.trim(), storage);
+      inp.value = resolved.markdown;
+      inp.focus();
+      showToast(`제목 변환됨: ${resolved.title.slice(0, 36)}`);
+    });
+
+    imgBtn?.addEventListener('click', e => {
+      e.stopPropagation();
+      triggerFilePicker(async files => {
+        try {
+          showToast('이미지 압축·업로드 중...');
+          const res = await uploadAndFormatImage(files[0], currentPath, inp.value.trim());
+          await insertAtRow(`- \`–\` ${res.markdown}`);
+          showToast(`이미지 첨부 완료 (${res.kb}KB ${res.ext.toUpperCase()} · EXIF 제거)`);
+        } catch (err) {
+          showToast(err.message || '이미지 첨부 실패');
+        }
+      });
+    });
+
+    inp.addEventListener('keydown', async e => {
+      if (e.key === 'Enter' && inp.value.trim()) {
+        let entry = inp.value.trim();
+        const sym = syms[sIdx];
+        // Auto-resolve bare YouTube/webpage URL into clean [title](url) when entered alone!
+        if (isSingleHttpUrl(entry)) {
+          showToast('링크 제목 자동 변환 중...');
+          const resolved = await resolveSmartLink(entry, storage);
+          entry = resolved.markdown;
+        }
+        if ((sym.key === 'todo' || sym.key === 'priority') && !extractContextTag(entry)) {
+          const mode = addCtxModes[cIdx].key;
+          const resolvedCtx = mode === 'auto' ? guessContextTag(entry, docTitleText) : (mode === 'none' ? '' : mode);
+          if (resolvedCtx) entry = `${entry} @${resolvedCtx}`;
+        }
+        await insertAtRow(sym.md + entry);
+      }
+    });
+  });
+}
+
+// ============================================================
+// Global Clipboard Image Paste & Drag-Drop onto Canvas
+// ============================================================
+document.addEventListener('paste', async e => {
+  const items = Array.from(e.clipboardData?.items || []);
+  const imgItem = items.find(it => it.type && it.type.startsWith('image/'));
+  if (!imgItem) return;
+  const file = imgItem.getAsFile();
+  if (!file) return;
+
+  // If Quick Compose modal is open, attach there!
+  if (document.getElementById('composeModal').classList.contains('open')) {
+    e.preventDefault();
+    await addComposeAttachment(file, composeTab);
+    return;
+  }
+
+  if (viewMode !== 'file' || currentReadonly || !currentPath) return;
+  e.preventDefault();
+  try {
+    showToast('클립보드 이미지 압축·업로드 중...');
+    const res = await uploadAndFormatImage(file, currentPath, '');
+    if (rawMode) {
+      const ta = document.getElementById('rawArea');
+      if (ta) {
+        const start = ta.selectionStart ?? ta.value.length;
+        const next = ta.value.slice(0, start) + res.markdown + ta.value.slice(ta.selectionEnd ?? start);
+        ta.value = next;
+        await saveNow(next);
+      }
+    } else {
+      const arr = currentContent.split(/\r?\n/);
+      insertBlockIntoSection(arr, /^메모(?:\s*·\s*회고)?$|^항목$/, [`- \`–\` ${res.markdown}`], '## 메모 · 회고');
+      await saveNow(arr.join('\n'), 'bujo: paste image');
+      renderCanvas();
+    }
+    showToast(`스크린샷 첨부 완료 (${res.kb}KB ${res.ext.toUpperCase()} · EXIF 제거)`);
+  } catch (err) {
+    showToast(err.message || '이미지 첨부 실패');
+  }
+});
+
+const canvasWrap = document.getElementById('canvasWrap');
+let fileDragDepth = 0;
+canvasWrap.addEventListener('dragenter', e => {
+  if (!e.dataTransfer?.types?.includes('Files') || viewMode !== 'file' || currentReadonly) return;
+  fileDragDepth++;
+  canvasWrap.classList.add('file-drop-active');
+});
+canvasWrap.addEventListener('dragover', e => {
+  if (!e.dataTransfer?.types?.includes('Files') || viewMode !== 'file' || currentReadonly) return;
+  e.preventDefault();
+});
+canvasWrap.addEventListener('dragleave', () => {
+  fileDragDepth = Math.max(0, fileDragDepth - 1);
+  if (fileDragDepth === 0) canvasWrap.classList.remove('file-drop-active');
+});
+canvasWrap.addEventListener('drop', async e => {
+  if (!e.dataTransfer?.files?.length || viewMode !== 'file' || currentReadonly) return;
+  const imgFile = Array.from(e.dataTransfer.files).find(f => f.type.startsWith('image/'));
+  fileDragDepth = 0;
+  canvasWrap.classList.remove('file-drop-active');
+  if (!imgFile) return;
+  e.preventDefault();
+  try {
+    showToast('드롭된 이미지 압축·업로드 중...');
+    const res = await uploadAndFormatImage(imgFile, currentPath, '');
+    const arr = currentContent.split(/\r?\n/);
+    insertBlockIntoSection(arr, /^메모(?:\s*·\s*회고)?$|^항목$/, [`- \`–\` ${res.markdown}`], '## 메모 · 회고');
+    await saveNow(arr.join('\n'), 'bujo: drop image');
+    renderCanvas();
+    showToast(`이미지 첨부 완료 (${res.kb}KB ${res.ext.toUpperCase()})`);
+  } catch (err) {
+    showToast(err.message || '이미지 업로드 실패');
+  }
+});
+
+// ============================================================
+// Global Search Modal (Mobile 1-tap 🔍 + Desktop Ctrl+K)
+// ============================================================
+const CAT_LABELS = { daily: '데일리', qt: 'QT', collections: '컬렉션', inbox: '인박스', weekly: '주간', core: '핵심' };
+
+function openSearchModal() {
+  const modal = document.getElementById('searchModal');
+  modal.classList.add('open');
+  const inp = document.getElementById('searchInput');
+  inp.value = '';
+  renderSearchResults();
+  setTimeout(() => inp.focus(), 40);
+}
+
+function closeSearchModal() {
+  document.getElementById('searchModal').classList.remove('open');
+}
+
+function renderSearchResults() {
+  const q = document.getElementById('searchInput').value;
+  const list = searchVault(storage.filesMap, storage.metaMap, q, searchCategory);
+  const el = document.getElementById('searchResults');
+  if (!list.length) {
+    el.innerHTML = `<div style="padding:20px;text-align:center;font-size:13px;color:var(--bw-syntax)">검색 결과가 없습니다.</div>`;
+    return;
+  }
+  el.innerHTML = list.map((r, idx) =>
+    `<button type="button" class="search-item${idx === 0 ? ' selected' : ''}" data-search-open="${escapeAttr(r.path)}">` +
+      `<div class="search-item-top">` +
+        `<span class="search-item-title">${escapeHtml(r.title)}</span>` +
+        `<span class="search-item-cat">${escapeHtml(CAT_LABELS[r.category] || r.category)} · ${escapeHtml(r.path.replace(/^bujo\//, ''))}</span>` +
+      `</div>` +
+      (r.snippet ? `<div class="search-item-snip">${escapeHtml(r.snippet)}</div>` : '') +
+    `</button>`
+  ).join('');
+}
+
+document.getElementById('btnSearch').addEventListener('click', openSearchModal);
+document.getElementById('btnCloseSearch').addEventListener('click', closeSearchModal);
+document.getElementById('searchModal').addEventListener('click', e => { if (e.target.id === 'searchModal') closeSearchModal(); });
+document.getElementById('searchInput').addEventListener('input', renderSearchResults);
+document.getElementById('searchInput').addEventListener('keydown', e => {
+  if (e.key === 'Enter') {
+    const first = document.querySelector('#searchResults .search-item');
+    if (first) { closeSearchModal(); openFile(first.dataset.searchOpen); }
+  }
+});
+document.getElementById('searchChips').addEventListener('click', e => {
+  const btn = e.target.closest('[data-search-cat]');
+  if (!btn) return;
+  searchCategory = btn.dataset.searchCat;
+  document.querySelectorAll('#searchChips [data-search-cat]').forEach(b => b.classList.toggle('active', b === btn));
+  renderSearchResults();
+});
+document.getElementById('searchResults').addEventListener('click', e => {
+  const btn = e.target.closest('[data-search-open]');
+  if (!btn) return;
+  closeSearchModal();
+  closeMobileDrawer();
+  openFile(btn.dataset.searchOpen);
+});
+
+// ============================================================
+// Migration Review Modal (Mindful BuJo Migration)
+// ============================================================
+function openMigrateModal() {
+  renderMigrateModal();
+  document.getElementById('migrateModal').classList.add('open');
+}
+
+function closeMigrateModal() {
+  document.getElementById('migrateModal').classList.remove('open');
+}
+
+function renderMigrateModal() {
+  const body = document.getElementById('migrateBody');
+  const items = vault ? vault.migrationTasks : [];
+  const today = storage.lastTreeInfo.today || todayStr();
+  const ym = today.slice(0, 7);
+
+  if (!items.length) {
+    body.innerHTML = `<div style="padding:26px 8px;text-align:center;color:var(--bw-text-soft);font-size:13.5px">이전 데일리 로그에 미완료 항목이 없습니다. 깔끔하게 정리되었습니다!</div>`;
+    return;
+  }
+
+  body.innerHTML =
+    `<p style="font-size:12.5px;color:var(--bw-text-soft);margin-bottom:12px;line-height:1.55">` +
+      `불렛저널의 핵심은 <strong>의식적인 선별</strong>입니다. 각 항목이 여전히 가치 있는지 확인하고 이월(<code>&gt;</code>), 월간 스케줄(<code>&lt;</code>), 완료(<code>×</code>), 취소(<code>~</code>)를 선택하세요.` +
+    `</p>` +
+    items.map((t, idx) =>
+      `<div class="mig-item" data-mig-idx="${idx}">` +
+        `<div class="mig-item-text">${t.priority ? '<span class="prio-star">*</span>' : ''}${escapeHtml(t.text)}</div>` +
+        `<div class="mig-item-meta"><span>원본: ${escapeHtml(t.sourceName)}</span>${t.context ? `<span>@${escapeHtml(t.context)}</span>` : ''}</div>` +
+        `<div class="mig-actions">` +
+          `<button type="button" class="mig-btn primary" data-mig-act="today" data-mig-idx="${idx}">&gt; 오늘(${today.slice(5)})로 이월</button>` +
+          `<button type="button" class="mig-btn" data-mig-act="monthly" data-mig-idx="${idx}">&lt; ${ym} 월간으로</button>` +
+          `<button type="button" class="mig-btn done" data-mig-act="done" data-mig-idx="${idx}">× 완료</button>` +
+          `<button type="button" class="mig-btn cancel" data-mig-act="cancel" data-mig-idx="${idx}">~ 취소</button>` +
+        `</div>` +
+      `</div>`
+    ).join('');
+}
+
+document.getElementById('migrateBody').addEventListener('click', async e => {
+  const btn = e.target.closest('[data-mig-act]');
+  if (!btn || !vault) return;
+  const act = btn.dataset.migAct;
+  const task = vault.migrationTasks[Number(btn.dataset.migIdx)];
+  if (!task) return;
+
+  await withFileLock(task.path, async () => {
+    const today = storage.lastTreeInfo.today || todayStr();
+    const ym = today.slice(0, 7);
+    const srcRaw = storage.filesMap.get(task.path);
+    if (typeof srcRaw !== 'string') return;
+    const srcArr = srcRaw.split(/\r?\n/);
+    if (task.lineIndex < 0 || task.lineIndex >= srcArr.length) return;
+
+    if (act === 'today') {
+      const block = extractBulletBlock(srcArr, task.lineIndex);
+      block[0] = `- [ ] ${task.priority ? '* ' : ''}${task.text}`;
+      const addRes = await appendEntryToFile(`bujo/daily/${today}.md`, block, {
+        secRegex: /^할\s*일$/, fallbackHeading: '## 할 일',
+        createTemplateFn: () => newDailyTemplate(today)
+      });
+      if (!addRes || !addRes.ok) return;
+      const nextSrc = setBulletStatusAndMove(srcArr, task.lineIndex, 'migrated');
+      if (nextSrc) {
+        const srcRes = await persistFile(task.path, nextSrc.join('\n'), { commitMsg: `bujo: migrate task to ${today}` });
+        if (!srcRes || !srcRes.ok) {
+          showToast(`오늘(${today})에는 추가됐으나 원본 표시(>) 저장에 실패했습니다.`);
+          return;
+        }
+      }
+      showToast(`오늘(${today})로 이월되었습니다.`);
+    } else if (act === 'monthly') {
+      const block = extractBulletBlock(srcArr, task.lineIndex);
+      block[0] = `- [ ] ${task.priority ? '* ' : ''}${task.text}`;
+      const futureContent = storage.filesMap.get('bujo/future.md') || '';
+      const addRes = await appendEntryToFile(`bujo/${ym}.md`, block, {
+        secRegex: /^이달의\s*할\s*일$/, fallbackHeading: '## 이달의 할 일',
+        createTemplateFn: () => newMonthlyTemplate(ym, futureContent)
+      });
+      if (!addRes || !addRes.ok) return;
+      const nextSrc = setBulletStatusAndMove(srcArr, task.lineIndex, 'scheduled');
+      if (nextSrc) {
+        const srcRes = await persistFile(task.path, nextSrc.join('\n'), { commitMsg: `bujo: schedule task to ${ym}` });
+        if (!srcRes || !srcRes.ok) {
+          showToast(`${ym} 월간 로그에는 추가됐으나 원본 표시(<) 저장에 실패했습니다.`);
+          return;
+        }
+      }
+      showToast(`${ym} 월간 로그로 스케줄링되었습니다.`);
+    } else if (act === 'done') {
+      const nextSrc = setBulletStatusAndMove(srcArr, task.lineIndex, 'done');
+      if (nextSrc) {
+        const srcRes = await persistFile(task.path, nextSrc.join('\n'), { commitMsg: 'bujo: complete task in review' });
+        if (srcRes && srcRes.ok) showToast('완료 처리되었습니다.');
+      }
+    } else if (act === 'cancel') {
+      const nextSrc = setBulletStatusAndMove(srcArr, task.lineIndex, 'canceled');
+      if (nextSrc) {
+        const srcRes = await persistFile(task.path, nextSrc.join('\n'), { commitMsg: 'bujo: cancel task in review' });
+        if (srcRes && srcRes.ok) showToast('취소(~) 처리되었습니다.');
+      }
+    }
+  });
+
+  renderMigrateModal();
+  if (viewMode === 'file') renderCanvas();
+  else renderContextsCanvas();
+});
+
+document.getElementById('btnMigrate').addEventListener('click', openMigrateModal);
+document.getElementById('btnCloseMigrate').addEventListener('click', closeMigrateModal);
+document.getElementById('migrateModal').addEventListener('click', e => { if (e.target.id === 'migrateModal') closeMigrateModal(); });
+
+// ============================================================
+// 1-tap Unified Quick Compose / New Note Sheet (+)
+// ============================================================
+function getFileH2Sections(relPath) {
+  const content = storage.filesMap.get(relPath) || (relPath.startsWith('bujo/daily/') ? newDailyTemplate(baseName(relPath)) : '');
+  const headings = [];
+  for (const ln of String(content).split(/\r?\n/)) {
+    const m = ln.match(/^##\s+(.+)$/);
+    if (m) headings.push(m[1].trim());
+  }
+  const usable = headings.filter(h => !/^완료$/.test(h));
+  return usable.length ? usable : headings;
+}
+
+function populateComposeSections(targetPath, preferYoutube = false) {
+  const sel = document.getElementById('qSectionSelect');
+  const field = document.getElementById('qSectionField');
+  const sections = getFileH2Sections(targetPath);
+  if (!sections.length) {
+    field.style.display = 'none';
+    sel.innerHTML = '';
+    return;
+  }
+  field.style.display = '';
+  sel.innerHTML = sections.map(s => `<option value="${escapeAttr(s)}">## ${escapeHtml(s)}</option>`).join('');
+
+  // Smart default section selection matching symbol & content
+  let pick = '';
+  if (preferYoutube) pick = sections.find(s => /유튜브|영상|클립/.test(s)) || '';
+  if (!pick) {
+    if (qSym === 'event') pick = sections.find(s => /일정/.test(s)) || '';
+    else if (qSym === 'note') pick = sections.find(s => /메모|회고|유튜브|만족|코디/.test(s)) || '';
+    else pick = sections.find(s => /할\s*일|체크리스트|읽고\s*싶은|사고\s*싶은|항목/.test(s)) || '';
+  }
+  sel.value = pick || sections[0];
+}
+
+function syncComposeCtxVisibility() {
+  const row = document.getElementById('qCtxChips');
+  if (row) row.style.display = (qSym === 'todo' || qSym === 'priority') ? 'flex' : 'none';
+}
+
+function populateComposeTargets(preferredPath = '') {
+  const sel = document.getElementById('qTargetSelect');
+  const today = storage.lastTreeInfo.today || todayStr();
+  const opts = [
+    `<option value="bujo/daily/${today}.md">오늘 데일리 (${today})</option>`
+  ];
+  if (vault) {
+    for (const ib of vault.inbox) {
+      opts.push(`<option value="${escapeAttr(ib.path)}">인박스 · ${escapeHtml(ib.title)}</option>`);
+    }
+    for (const col of vault.collections) {
+      opts.push(`<option value="${escapeAttr(col.path)}">컬렉션 · ${escapeHtml(col.title)}</option>`);
+    }
+    for (const mo of vault.monthly.slice(0, 2)) {
+      opts.push(`<option value="${escapeAttr(mo.path)}">월간 · ${escapeHtml(mo.title)}</option>`);
+    }
+  }
+  sel.innerHTML = opts.join('');
+  if (preferredPath && Array.from(sel.options).some(o => o.value === preferredPath)) {
+    sel.value = preferredPath;
+  }
+  populateComposeSections(sel.value, Boolean(extractYoutubeId(document.getElementById('qContentInput').value)));
+}
+
+function setComposeTab(tab) {
+  composeTab = tab;
+  document.querySelectorAll('[data-compose-tab]').forEach(b => b.classList.toggle('active', b.dataset.composeTab === tab));
+  document.getElementById('composeQuickPane').style.display = tab === 'quick' ? '' : 'none';
+  document.getElementById('composeNotePane').style.display = tab === 'note' ? '' : 'none';
+}
+
+function renderComposeAttachments(tab) {
+  const list = tab === 'quick' ? qAttachments : nAttachments;
+  const el = document.getElementById(tab === 'quick' ? 'qAttachList' : 'nAttachList');
+  el.innerHTML = list.map((a, idx) =>
+    `<div class="attach-thumb"><img src="${a.dataUrl}" alt="" /><button type="button" data-rm-att="${tab}:${idx}">×</button></div>`
+  ).join('');
+}
+
+async function addComposeAttachment(file, tab) {
+  const statusEl = document.getElementById(tab === 'quick' ? 'qAttachStatus' : 'nAttachStatus');
+  statusEl.textContent = '압축 중...';
+  try {
+    const c = await compressImage(file, { maxWidth: 1400, quality: 0.82 });
+    const item = { base64: c.base64, dataUrl: c.dataUrl, ext: c.ext, filename: generateAssetFilename(c.ext), size: c.size };
+    if (tab === 'quick') qAttachments.push(item);
+    else nAttachments.push(item);
+    renderComposeAttachments(tab);
+    statusEl.textContent = `준비됨 (${Math.max(1, Math.round(c.size / 1024))}KB ${c.ext.toUpperCase()} · EXIF 제거)`;
+  } catch (err) {
+    statusEl.textContent = err.message || '압축 실패';
+  }
+}
+
+function openComposeModal({ tab = 'quick', noteType = 'inbox', prefillText = '', preferredTarget = '' } = {}) {
+  qAttachments = [];
+  nAttachments = [];
+  renderComposeAttachments('quick');
+  renderComposeAttachments('note');
+  document.getElementById('qAttachStatus').textContent = '';
+  document.getElementById('nAttachStatus').textContent = '';
+  document.getElementById('qContentInput').value = prefillText;
+  document.getElementById('nTitleInput').value = '';
+  document.getElementById('nBodyInput').value = '';
+  document.getElementById('nTypeSelect').value = noteType;
+  document.getElementById('nDateInput').value = storage.lastTreeInfo.today || todayStr();
+  updateNoteTypeFields();
+  syncComposeCtxVisibility();
+  populateComposeTargets(preferredTarget || (viewMode === 'file' ? currentPath : ''));
+  setComposeTab(tab);
+  document.getElementById('composeModal').classList.add('open');
+  setTimeout(() => {
+    (tab === 'quick' ? document.getElementById('qContentInput') : document.getElementById('nTitleInput')).focus();
+  }, 40);
+}
+
+function closeComposeModal() {
+  document.getElementById('composeModal').classList.remove('open');
+}
+
+function updateNoteTypeFields() {
+  const t = document.getElementById('nTypeSelect').value;
+  document.getElementById('nTitleField').style.display = (t === 'inbox' || t === 'collection') ? '' : 'none';
+  document.getElementById('nDateField').style.display = (t === 'daily' || t === 'monthly') ? '' : 'none';
+  document.getElementById('nDateLabel').textContent = t === 'monthly' ? '대상 월 (해당 월의 아무 날짜 선택)' : '날짜';
+}
+
+document.getElementById('btnCompose').addEventListener('click', () => openComposeModal({ tab: 'quick' }));
+document.getElementById('btnNewInbox').addEventListener('click', () => { closeMobileDrawer(); openComposeModal({ tab: 'note', noteType: 'inbox' }); });
+document.getElementById('btnNewCol').addEventListener('click', () => { closeMobileDrawer(); openComposeModal({ tab: 'note', noteType: 'collection' }); });
+document.getElementById('btnCloseCompose').addEventListener('click', closeComposeModal);
+document.getElementById('btnComposeCancel').addEventListener('click', closeComposeModal);
+document.getElementById('composeModal').addEventListener('click', e => { if (e.target.id === 'composeModal') closeComposeModal(); });
+document.querySelectorAll('[data-compose-tab]').forEach(b => b.addEventListener('click', () => setComposeTab(b.dataset.composeTab)));
+document.getElementById('nTypeSelect').addEventListener('change', updateNoteTypeFields);
+document.getElementById('qTargetSelect').addEventListener('change', e => {
+  populateComposeSections(e.target.value, Boolean(extractYoutubeId(document.getElementById('qContentInput').value)));
+});
+
+document.getElementById('qMetaChips').addEventListener('click', e => {
+  const btn = e.target.closest('[data-q-sym]');
+  if (!btn) return;
+  qSym = btn.dataset.qSym;
+  document.querySelectorAll('#qMetaChips [data-q-sym]').forEach(b => b.classList.toggle('active', b === btn));
+  syncComposeCtxVisibility();
+  populateComposeSections(document.getElementById('qTargetSelect').value, Boolean(extractYoutubeId(document.getElementById('qContentInput').value)));
+});
+document.getElementById('qCtxChips').addEventListener('click', e => {
+  const btn = e.target.closest('[data-q-ctx]');
+  if (!btn) return;
+  qCtx = btn.dataset.qCtx;
+  document.querySelectorAll('#qCtxChips [data-q-ctx]').forEach(b => b.classList.toggle('active', b === btn));
+});
+
+document.getElementById('btnQAttachImg').addEventListener('click', () => triggerFilePicker(files => addComposeAttachment(files[0], 'quick')));
+document.getElementById('btnNAttachImg').addEventListener('click', () => triggerFilePicker(files => addComposeAttachment(files[0], 'note')));
+
+document.getElementById('composeModal').addEventListener('click', e => {
+  const rm = e.target.closest('[data-rm-att]');
+  if (!rm) return;
+  const [tab, idxStr] = rm.dataset.rmAtt.split(':');
+  const idx = Number(idxStr);
+  if (tab === 'quick') qAttachments.splice(idx, 1);
+  else nAttachments.splice(idx, 1);
+  renderComposeAttachments(tab);
+});
+
+async function handleSmartLinkButton(textareaId, statusId) {
+  const ta = document.getElementById(textareaId);
+  const st = document.getElementById(statusId);
+  // Find first bare URL that is NOT already wrapped inside markdown [title](url)
+  const val = ta.value;
+  let bareMatch = null;
+  const re = /https?:\/\/[^\s<>]+/gi;
+  let m;
+  while ((m = re.exec(val)) !== null) {
+    const before = val.slice(Math.max(0, m.index - 2), m.index);
+    if (before.endsWith('](')) continue;
+    bareMatch = { url: m[0], index: m.index };
+    break;
+  }
+
+  if (!bareMatch && /\[[^\]]+\]\(https?:\/\/[^)\s]+\)/i.test(val)) {
+    st.textContent = '이미 마크다운 링크로 변환되어 있습니다.';
+    return;
+  }
+
+  const rawUrl = bareMatch
+    ? bareMatch.url
+    : (await openPromptDialog({
+        title: 'URL 제목 자동 변환',
+        message: '변환할 유튜브 또는 웹페이지 URL을 입력하세요.',
+        placeholder: 'https://...',
+        okText: '변환'
+      }) || '').trim();
+  if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) return;
+  st.textContent = '제목 조회 중...';
+  const res = await resolveSmartLink(rawUrl, storage);
+  if (bareMatch) {
+    ta.value = val.slice(0, bareMatch.index) + res.markdown + val.slice(bareMatch.index + bareMatch.url.length);
+  } else {
+    ta.value = (val ? val + '\n' : '') + res.markdown;
+  }
+  st.textContent = `변환됨: ${res.title.slice(0, 32)}`;
+  // Suggest watch-list if YouTube URL in quick tab!
+  if (textareaId === 'qContentInput' && res.type === 'youtube') {
+    const sel = document.getElementById('qTargetSelect');
+    if (Array.from(sel.options).some(o => o.value === 'bujo/collections/watch-list.md')) {
+      showToast('유튜브 영상 감지 — 보고 싶은 영상 컬렉션에 저장할까요?', '선택', () => {
+        sel.value = 'bujo/collections/watch-list.md';
+        qSym = 'note';
+        document.querySelectorAll('#qMetaChips [data-q-sym]').forEach(b => b.classList.toggle('active', b.dataset.qSym === 'note'));
+        syncComposeCtxVisibility();
+        populateComposeSections(sel.value, true);
+      });
+    }
+  }
+}
+
+document.getElementById('btnQSmartLink').addEventListener('click', () => handleSmartLinkButton('qContentInput', 'qAttachStatus'));
+document.getElementById('btnNSmartLink').addEventListener('click', () => handleSmartLinkButton('nBodyInput', 'nAttachStatus'));
+
+document.getElementById('btnComposeSubmit').addEventListener('click', async () => {
+  const btn = document.getElementById('btnComposeSubmit');
+  btn.disabled = true;
+  btn.textContent = '저장 중...';
+  try {
+    const today = storage.lastTreeInfo.today || todayStr();
+    const ymNow = today.slice(0, 7);
+
+    if (composeTab === 'quick') {
+      const targetPath = document.getElementById('qTargetSelect').value || `bujo/daily/${today}.md`;
+      let text = document.getElementById('qContentInput').value.trim();
+      if (!text && !qAttachments.length) { showToast('내용이나 이미지를 입력해 주세요.'); return; }
+
+      if (isSingleHttpUrl(text)) {
+        const resolved = await resolveSmartLink(text, storage);
+        text = resolved.markdown;
+      }
+
+      const mdLines = [];
+      if (text) {
+        const prefix = { todo: '- [ ] ', priority: '- [ ] * ', event: '- `○` ', note: '- `–` ' }[qSym] || '- [ ] ';
+        let line = text;
+        if ((qSym === 'todo' || qSym === 'priority') && !extractContextTag(line)) {
+          const resolvedCtx = qCtx === 'auto' ? guessContextTag(line) : (qCtx === 'none' ? '' : qCtx);
+          if (resolvedCtx) line = `${line} @${resolvedCtx}`;
+        }
+        mdLines.push(prefix + line);
+      }
+
+      for (const att of qAttachments) {
+        const up = await storage.uploadAsset({ base64: att.base64, filename: att.filename, dir: `bujo/assets/${ymNow}` });
+        if (!up || !up.ok) {
+          showToast(up?.error || '이미지 업로드에 실패해 저장을 중단했습니다.');
+          return;
+        }
+        mdLines.push(`- \`–\` ![](${relativeAssetHref(targetPath, up.path)})`);
+      }
+
+      const chosenSec = document.getElementById('qSectionSelect').value.trim();
+      const escapedSec = chosenSec ? chosenSec.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : '';
+      const secRegex = escapedSec
+        ? new RegExp('^' + escapedSec + '$')
+        : (qSym === 'note' ? /^메모(?:\s*·\s*회고)?$|^항목$/ : (qSym === 'event' ? /^일정\s*·\s*핵심$|^이달의\s*일정$/ : /^할\s*일$|^이달의\s*할\s*일$|^항목$/));
+      const fallbackH = chosenSec ? `## ${chosenSec}` : (qSym === 'note' ? '## 메모 · 회고' : (qSym === 'event' ? '## 일정 · 핵심' : '## 할 일'));
+      const res = await appendEntryToFile(targetPath, mdLines, {
+        secRegex, fallbackHeading: fallbackH,
+        createTemplateFn: targetPath.startsWith('bujo/daily/') ? () => newDailyTemplate(today) : null
+      });
+      if (res.ok) {
+        closeComposeModal();
+        showToast('기록이 저장되었습니다.', '열기', () => openFile(targetPath));
+        if (currentPath === targetPath) renderCanvas();
+        else if (viewMode === 'contexts') renderContextsCanvas();
+      }
+      return;
+    }
+
+    // Tab 2: New Note creation
+    const noteType = document.getElementById('nTypeSelect').value;
+    const title = document.getElementById('nTitleInput').value.trim();
+    const dateVal = document.getElementById('nDateInput').value || today;
+    let body = document.getElementById('nBodyInput').value.trim();
+
+    let targetPath = '';
+    let content = '';
+
+    if (noteType === 'daily') {
+      targetPath = `bujo/daily/${dateVal}.md`;
+      content = storage.filesMap.get(targetPath) || newDailyTemplate(dateVal);
+    } else if (noteType === 'monthly') {
+      const ym = dateVal.slice(0, 7);
+      targetPath = `bujo/${ym}.md`;
+      const fut = storage.filesMap.get('bujo/future.md') || '';
+      content = storage.filesMap.get(targetPath) || newMonthlyTemplate(ym, fut);
+    } else if (noteType === 'inbox') {
+      if (!title) { showToast('노트 제목을 입력해 주세요.'); return; }
+      let slug = slugifyFilename(title, 'inbox');
+      targetPath = `bujo/inbox/${slug}.md`;
+      let n = 2;
+      while (storage.filesMap.has(targetPath)) { targetPath = `bujo/inbox/${slug}-${n++}.md`; }
+    } else if (noteType === 'collection') {
+      if (!title) { showToast('컬렉션 제목을 입력해 주세요.'); return; }
+      let slug = slugifyFilename(title, 'col');
+      targetPath = `bujo/collections/${slug}.md`;
+      let n = 2;
+      while (storage.filesMap.has(targetPath)) { targetPath = `bujo/collections/${slug}-${n++}.md`; }
+    }
+
+    // Upload any attached images for this new note (abort on failure)
+    const imgLines = [];
+    for (const att of nAttachments) {
+      const up = await storage.uploadAsset({ base64: att.base64, filename: att.filename, dir: `bujo/assets/${ymNow}` });
+      if (!up || !up.ok) {
+        showToast(up?.error || '이미지 업로드에 실패해 노트 생성을 중단했습니다.');
+        return;
+      }
+      imgLines.push(`- \`–\` ![](${relativeAssetHref(targetPath, up.path)})`);
+    }
+    if (imgLines.length) body = (body ? body + '\n\n' : '') + imgLines.join('\n');
+
+    if (noteType === 'inbox') content = newInboxTemplate(title, today, body);
+    else if (noteType === 'collection') content = newCollectionTemplate(title, body);
+    else if (body) {
+      const arr = content.split(/\r?\n/);
+      insertBlockIntoSection(arr, /^메모(?:\s*·\s*회고)?$|^이달의\s*할\s*일$/, body.split(/\r?\n/), '## 메모 · 회고');
+      content = arr.join('\n');
+    }
+
+    const res = await persistFile(targetPath, content, { commitMsg: `bujo: create ${baseName(targetPath)}` });
+    if (res.ok) {
+      // Auto-register collection in bujo/index.md!
+      if (noteType === 'collection') {
+        const idxRaw = storage.filesMap.get('bujo/index.md');
+        if (typeof idxRaw === 'string') {
+          const updatedIdx = addCollectionLinkToIndex(idxRaw, title, targetPath.split('/').pop());
+          if (updatedIdx) await persistFile('bujo/index.md', updatedIdx, { commitMsg: `bujo: link collection ${title}` });
+        }
+      }
+      closeComposeModal();
+      await openFile(targetPath);
+      showToast(`새 노트가 생성되었습니다: ${title || baseName(targetPath)}`);
+    }
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '저장';
+  }
+});
+
+// ============================================================
+// Sidebar Quick Creators (+ 오늘 Daily, + 오늘 QT, + 이번 달 Monthly)
+// ============================================================
+document.getElementById('btnNewDaily').addEventListener('click', async () => {
+  closeMobileDrawer();
+  const today = storage.lastTreeInfo.today || todayStr();
+  const rel = `bujo/daily/${today}.md`;
+  if (!storage.filesMap.has(rel)) {
+    await persistFile(rel, newDailyTemplate(today), { commitMsg: `bujo: create daily ${today}` });
+  }
+  await openFile(rel);
+});
+
+document.getElementById('btnNewQt').addEventListener('click', async () => {
+  closeMobileDrawer();
+  const today = storage.lastTreeInfo.today || todayStr();
+  const rel = `bujo/qt/${today}.md`;
+  if (!storage.filesMap.has(rel)) {
+    await persistFile(rel, newQtTemplate(today), { commitMsg: `bujo: create qt ${today}` });
+  }
+  await openFile(rel);
+});
+
+document.getElementById('btnNewMonthly').addEventListener('click', async () => {
+  closeMobileDrawer();
+  const ym = (storage.lastTreeInfo.today || todayStr()).slice(0, 7);
+  const rel = `bujo/${ym}.md`;
+  if (!storage.filesMap.has(rel)) {
+    const fut = storage.filesMap.get('bujo/future.md') || '';
+    await persistFile(rel, newMonthlyTemplate(ym, fut), { commitMsg: `bujo: create monthly ${ym}` });
+    showToast(`${ym} 월간 로그 생성 완료 (퓨처 로그 일정 반영)`);
+  }
+  await openFile(rel);
+});
+
+// ============================================================
+// Topbar, Conflict Modal, GitHub Modal & Global Shortcuts
+// ============================================================
+document.getElementById('sidebarBackdrop').addEventListener('click', closeMobileDrawer);
+document.getElementById('btnSidebar').addEventListener('click', e => {
+  const hidden = document.body.classList.toggle('sidebar-hidden');
+  e.currentTarget.classList.toggle('active', !hidden);
+  if (isNarrowViewport()) document.body.classList.toggle('mobile-drawer-open', !hidden);
+});
+document.getElementById('btnFocus').addEventListener('click', e => {
+  const on = document.body.classList.toggle('focus-mode');
+  e.currentTarget.classList.toggle('active', on);
+  localStorage.setItem('bw_focus', on ? '1' : '0');
+});
+document.getElementById('btnRaw').addEventListener('click', async e => {
+  if (viewMode === 'contexts') { showToast('개별 문서에서 MD 원문을 열 수 있습니다.'); return; }
+  const flushRes = await flushPendingSave();
+  if (flushRes && !flushRes.ok) return;
+  rawMode = !rawMode;
+  e.currentTarget.classList.toggle('active', rawMode);
+  renderCanvas();
+});
+function togglePreviewMode() {
+  previewEnabled = !previewEnabled;
+  document.body.classList.toggle('hide-previews', !previewEnabled);
+  syncPreviewButtons();
+  localStorage.setItem('bw_preview', previewEnabled ? '1' : '0');
+  if (previewEnabled) hydratePreviews();
+}
+document.getElementById('btnPreview').addEventListener('click', togglePreviewMode);
+document.getElementById('btnMobilePreview')?.addEventListener('click', togglePreviewMode);
+
+// In-app dialog modal handlers
+document.getElementById('btnDialogClose').addEventListener('click', () => {
+  const isPrompt = document.getElementById('dialogInputWrap').style.display !== 'none';
+  closeAppDialog(isPrompt ? null : false);
+});
+document.getElementById('btnDialogCancel').addEventListener('click', () => {
+  const isPrompt = document.getElementById('dialogInputWrap').style.display !== 'none';
+  closeAppDialog(isPrompt ? null : false);
+});
+document.getElementById('btnDialogOk').addEventListener('click', () => {
+  const isPrompt = document.getElementById('dialogInputWrap').style.display !== 'none';
+  closeAppDialog(isPrompt ? document.getElementById('dialogInput').value : true);
+});
+document.getElementById('dialogInput').addEventListener('keydown', e => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    closeAppDialog(e.target.value);
+  }
+});
+document.getElementById('dialogModal').addEventListener('click', e => {
+  if (e.target.id === 'dialogModal') {
+    const isPrompt = document.getElementById('dialogInputWrap').style.display !== 'none';
+    closeAppDialog(isPrompt ? null : false);
+  }
+});
+document.getElementById('btnTheme').addEventListener('click', e => {
+  const isDark = document.body.classList.toggle('dark');
+  e.currentTarget.textContent = isDark ? '☀' : '☾';
+  localStorage.setItem('bw_dark', isDark ? '1' : '0');
+  updateThemeColorMeta();
+});
+document.querySelectorAll('[data-font]').forEach(btn => btn.addEventListener('click', () => applyFont(btn.dataset.font)));
+
+document.getElementById('lightbox').addEventListener('click', () => {
+  document.getElementById('lightbox').classList.remove('open');
+  document.getElementById('lightboxImg').src = '';
+});
+document.addEventListener('click', () => {
+  document.querySelectorAll('.ctx-chip-wrap.open, .triage-wrap.picker-open, .triage-wrap.col-open')
+    .forEach(w => w.classList.remove('open', 'picker-open', 'col-open'));
+});
+document.addEventListener('keydown', e => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+    e.preventDefault();
+    openSearchModal();
+    return;
+  }
+  if (e.key === 'Escape') {
+    document.getElementById('lightbox').classList.remove('open');
+    document.getElementById('lightboxImg').src = '';
+    if (dialogResolver) {
+      const isPrompt = document.getElementById('dialogInputWrap').style.display !== 'none';
+      closeAppDialog(isPrompt ? null : false);
+      return;
+    }
+    closeSearchModal();
+    closeMigrateModal();
+    closeComposeModal();
+    closeConflictModal();
+    document.querySelectorAll('.ctx-chip-wrap.open').forEach(w => w.classList.remove('open'));
+  }
+});
+
+// Conflict resolution modal handlers
+document.getElementById('btnCloseConflict').addEventListener('click', closeConflictModal);
+document.getElementById('btnConflictReload').addEventListener('click', () => {
+  if (!pendingConflict) return;
+  const info = pendingConflict;
+  closeConflictModal();
+  storage.applyExternalVersion(info.path, info.latestContent, info.latestVersion);
+  clearPendingDraft(info.path);
+  if (info.path === currentPath) {
+    currentContent = info.latestContent;
+    currentVersion = info.latestVersion;
+    setSavePill('원격 최신본 반영됨');
+    renderCanvas();
+  }
+  rebuildVaultAndNav();
+  showToast('원격 최신본을 불러왔습니다.');
+});
+document.getElementById('btnConflictOverwrite').addEventListener('click', async () => {
+  if (!pendingConflict) return;
+  const info = pendingConflict;
+  closeConflictModal();
+  const r = await persistFile(info.path, info.localContent, { forceOverwrite: true });
+  if (r.ok) showToast('내 수정본으로 저장되었습니다.');
+});
+
+// GitHub Auth Modal
+function openGhModal(required = false) {
+  document.getElementById('ghRepoInp').value = storage.gh.repo;
+  document.getElementById('ghBranchInp').value = storage.gh.branch;
+  document.getElementById('ghTokenInp').value = storage.gh.token;
+  document.getElementById('ghDefCtxInp').value = storage.gh.defaultContext || '';
+  document.getElementById('ghErrMsg').textContent = '';
+  document.getElementById('btnGhCancel').style.display = (required && !storage.gh.token) ? 'none' : 'inline-block';
+  document.getElementById('btnGhLogout').style.display = storage.gh.token ? 'inline-block' : 'none';
+  document.getElementById('ghModal').classList.add('open');
+}
+
+if (IS_GITHUB_MODE) {
+  const settingsBtn = document.getElementById('btnGhSettings');
+  settingsBtn.style.display = 'inline-block';
+  settingsBtn.addEventListener('click', () => openGhModal(false));
+  document.getElementById('btnGhCancel').addEventListener('click', () => document.getElementById('ghModal').classList.remove('open'));
+  document.getElementById('btnGhLogout').addEventListener('click', () => {
+    storage.clearGhConfig();
+    clearPendingDraft();
+    vault = null;
+    currentPath = '';
+    currentContent = '';
+    currentVersion = null;
+    rawMode = false;
+    document.getElementById('canvas').innerHTML = '';
+    for (const id of ['navInbox', 'navContexts', 'navDaily', 'navQt', 'navCore', 'navCollections', 'navWeekly']) {
+      const el = document.getElementById(id);
+      if (el) el.innerHTML = '';
+    }
+    document.getElementById('docPath').textContent = '';
+    document.getElementById('docName').textContent = 'GitHub 연결 필요';
+    setSavePill('');
+    openGhModal(true);
+  });
+  document.getElementById('btnGhSave').addEventListener('click', async () => {
+    const repo = document.getElementById('ghRepoInp').value.trim();
+    const branch = document.getElementById('ghBranchInp').value.trim() || 'main';
+    const token = document.getElementById('ghTokenInp').value.trim();
+    const defCtx = document.getElementById('ghDefCtxInp').value;
+    const errEl = document.getElementById('ghErrMsg');
+    if (!repo || !repo.includes('/')) { errEl.textContent = '저장소를 owner/repo 형식으로 입력해 주세요.'; return; }
+    if (!token) { errEl.textContent = 'GitHub Personal Access Token을 입력해 주세요.'; return; }
+    errEl.textContent = '연결 확인 중...';
+    try {
+      // Verify PAT & repo access BEFORE persisting credentials to localStorage
+      const headSha = await storage.verifyGhConnection({ repo, branch, token });
+      storage.saveGhConfig({ repo, branch, token, defaultContext: defCtx });
+      storage.gh.lastHeadSha = headSha;
+      document.getElementById('ghModal').classList.remove('open');
+      showToast('GitHub 저장소에 연결되었습니다.');
+      await loadVault('', { forceRemote: true });
+    } catch (err) {
+      errEl.textContent = err.message || '연결에 실패했습니다. 토큰과 권한을 확인해 주세요.';
+    }
+  });
+}
+
+// Manual Sync Button (Non-blocking!)
+document.getElementById('btnSync').addEventListener('click', async () => {
+  await flushPendingSave();
+  const dot = document.getElementById('syncDot');
+  const txt = document.getElementById('syncText');
+  dot.className = 'dot busy';
+  txt.textContent = 'GitHub 동기화 중...';
+  const res = await storage.runSync();
+  if (res && res.ok) {
+    dot.className = 'dot';
+    txt.textContent = (res.lastSync || '동기화 완료').replace(/^\[[^\]]+\]\s*/, '');
+    await loadVault(currentPath, { forceRemote: true });
+    showToast('최신 상태로 동기화되었습니다.');
+  } else {
+    dot.className = 'dot err';
+    txt.textContent = '동기화 확인 필요: ' + (res?.lastSync || res?.error || '');
+  }
+});
+
+// ============================================================
+// Auto-Refresh on App Resume / Window Focus (Fixed saveTimer!)
+// ============================================================
+let autoRefreshBusy = false;
+let lastAutoCheckAt = 0;
+let lastLocalSyncAt = 0;
+
+function isUserActivelyEditing() {
+  if (saveTimer !== null || pendingSave !== null || rawMode || dragTaskState) return true;
+  if (document.querySelector('.modal-overlay.open')) return true;
+  const active = document.activeElement;
+  if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.isContentEditable)) return true;
+  if (document.querySelector('.ctx-chip-wrap.open, .triage-wrap.picker-open, .triage-wrap.col-open')) return true;
+  return false;
+}
+
+async function applyLatestQuiet() {
+  if (isUserActivelyEditing()) return false;
+  const prevCur = currentContent;
+  const res = await storage.refreshVault({ forceRemoteTree: IS_GITHUB_MODE });
+  if (!res || !res.ok || isUserActivelyEditing()) return false;
+
+  rebuildVaultAndNav();
+  if (viewMode === 'contexts') {
+    if (res.changedCount > 0) { renderContextsCanvas(); return true; }
+    return false;
+  }
+  if (currentPath && storage.filesMap.has(currentPath)) {
+    const next = storage.filesMap.get(currentPath);
+    if (next !== prevCur) {
+      currentContent = next;
+      currentVersion = storage.versionMap.get(currentPath);
+      renderCanvas();
+      return true;
+    }
+  }
+  return res.changedCount > 0;
+}
+
+async function autoRefreshOnResume(force = false) {
+  if (autoRefreshBusy || isUserActivelyEditing()) return;
+  const now = Date.now();
+  if (!force && now - lastAutoCheckAt < 8000) return;
+  lastAutoCheckAt = now;
+  autoRefreshBusy = true;
+
+  const dot = document.getElementById('syncDot');
+  const txt = document.getElementById('syncText');
+  try {
+    if (IS_GITHUB_MODE) {
+      if (!storage.isConfigured()) return;
+      const changedRemote = await storage.checkRemoteChanged();
+      if (!changedRemote) return;
+      if (dot) dot.className = 'dot busy';
+      const changed = await applyLatestQuiet();
+      if (dot) dot.className = 'dot';
+      if (txt) txt.textContent = storage.lastTreeInfo.lastSync || '최신 반영됨';
+      if (changed) showToast('최신 내용으로 자동 갱신됨');
+      return;
+    }
+
+    let changed = await applyLatestQuiet();
+    if (force || now - lastLocalSyncAt >= 60000) {
+      lastLocalSyncAt = now;
+      if (dot) dot.className = 'dot busy';
+      const syncRes = await storage.runSync().catch(() => null);
+      if (syncRes && syncRes.ok) {
+        if (dot) dot.className = 'dot';
+        if (txt && syncRes.lastSync) txt.textContent = syncRes.lastSync.replace(/^\[[^\]]+\]\s*/, '');
+        const afterChanged = await applyLatestQuiet();
+        changed = changed || afterChanged;
+      } else if (dot) {
+        dot.className = 'dot';
+      }
+    }
+    if (changed) showToast('최신 내용으로 자동 갱신됨');
+  } catch {
+    if (dot) dot.className = 'dot';
+  } finally {
+    autoRefreshBusy = false;
+  }
+}
+
+function backupAndFlushOnLeave() {
+  if (pendingSave) {
+    savePendingDraft(pendingSave.path, pendingSave.content, pendingSave.version);
+    flushPendingSave({ keepalive: true });
+  }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') autoRefreshOnResume(false);
+  else backupAndFlushOnLeave();
+});
+window.addEventListener('pagehide', backupAndFlushOnLeave);
+window.addEventListener('focus', () => autoRefreshOnResume(false));
+window.addEventListener('pageshow', e => { if (e.persisted) autoRefreshOnResume(true); });
+window.addEventListener('beforeunload', e => {
+  if (pendingSave) {
+    backupAndFlushOnLeave();
+    e.preventDefault();
+    e.returnValue = '';
+  }
+});
+
+async function maybeRecoverPendingDraft() {
+  const draft = readPendingDraft();
+  if (!draft || !draft.path || typeof draft.content !== 'string') return;
+  const currentStored = storage.filesMap.get(draft.path);
+  if (currentStored === draft.content) {
+    clearPendingDraft(draft.path);
+    return;
+  }
+  const restore = await openConfirmDialog({
+    title: '미저장 임시 초안 복구',
+    message: `이전 세션에서 저장이 중단된 '${baseName(draft.path)}' 임시 초안이 남아 있습니다. 지금 복구해 저장할까요?`,
+    okText: '복구 및 저장'
+  });
+  if (restore) {
+    await openFile(draft.path);
+    const res = await persistFile(draft.path, draft.content, { commitMsg: 'bujo: recover interrupted draft' });
+    if (res && res.ok) {
+      clearPendingDraft(draft.path);
+      renderCanvas();
+      showToast('임시 초안이 복구되었습니다.');
+    }
+  } else {
+    clearPendingDraft(draft.path);
+  }
+}
+
+// ============================================================
+// Web Share Target & Deep Link (?share_url= / ?quick=1&url=)
+// ============================================================
+function handleIncomingShareParams() {
+  const sp = new URLSearchParams(location.search);
+  const shareUrl = sp.get('share_url') || sp.get('url') || '';
+  const shareTitle = sp.get('share_title') || sp.get('title') || '';
+  const shareText = sp.get('share_text') || sp.get('text') || '';
+  const isQuick = sp.get('quick') === '1' || Boolean(shareUrl || shareTitle || shareText);
+  if (!isQuick) return;
+
+  // Clean query params so reloads don't reopen modal
+  const cleanUrl = location.pathname + (sp.get('mode') ? `?mode=${sp.get('mode')}` : '');
+  history.replaceState(null, '', cleanUrl);
+
+  let prefill = '';
+  const urlMatch = shareUrl || (shareText.match(/https?:\/\/[^\s]+/i)?.[0] || '');
+  if (shareTitle && urlMatch) prefill = `[${shareTitle.replace(/[\[\]]/g, '')}](${urlMatch})`;
+  else prefill = [shareTitle, shareText, shareUrl].filter(Boolean).join(' ').trim();
+
+  let preferred = '';
+  if (urlMatch && extractYoutubeId(urlMatch) && storage.filesMap.has('bujo/collections/watch-list.md')) {
+    preferred = 'bujo/collections/watch-list.md';
+  }
+  openComposeModal({ tab: 'quick', prefillText: prefill, preferredTarget: preferred });
+}
+
+// Boot
+await loadVault();
+await maybeRecoverPendingDraft();
+handleIncomingShareParams();
