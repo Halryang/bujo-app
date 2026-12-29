@@ -7,7 +7,8 @@ import {
   newDailyTemplate, newInboxTemplate, newMonthlyTemplate, newQtTemplate,
   nextMondayStr, parseBulletLine, parseFrontmatter, relativeAssetHref,
   resolveRelativePath, searchVault, setBulletStatusAndMove,
-  setLineContextTag, slugifyFilename, stripContextTag, todayStr
+  setLineContextTag, slugifyFilename, sortPriorityFirst, stripContextTag,
+  todayStr, togglePriorityLine
 } from './bujo-core.js';
 
 import { BuJoStorage, IS_GITHUB_MODE } from './storage.js';
@@ -35,8 +36,10 @@ let currentReadonly = false;
 let rawMode = false;
 let viewMode = 'file'; // 'file' | 'contexts'
 let activeContextFilter = 'all';
+let ctxPriorityOnly = false;
 let docGroupByContext = localStorage.getItem('bw_ctx_group') !== '0';
 let docContextFilter = 'all';
+let docPriorityOnly = false;
 let focusedBlk = 0;
 
 let showAllDaily = false;
@@ -572,6 +575,7 @@ async function openFile(path, { forceRemote = false } = {}) {
   const wasContexts = viewMode === 'contexts';
   viewMode = 'file';
   docContextFilter = 'all';
+  docPriorityOnly = false;
 
   const res = await storage.readFile(path, { forceRemote });
   if (!res || !res.ok) {
@@ -597,11 +601,12 @@ async function openFile(path, { forceRemote = false } = {}) {
   }
 }
 
-async function openContextsView(filter = 'all') {
+async function openContextsView(filter = 'all', { keepPriorityFilter = false } = {}) {
   const flushRes = await flushPendingSave();
   if (flushRes && !flushRes.ok) return;
   viewMode = 'contexts';
   activeContextFilter = filter || 'all';
+  if (!keepPriorityFilter) ctxPriorityOnly = false;
   rawMode = false;
   document.getElementById('btnRaw').classList.remove('active');
   document.getElementById('docPath').textContent = 'contexts/';
@@ -1106,6 +1111,14 @@ function renderContextsCanvas() {
     return `<button type="button" class="ctx-pill${toneCls}${act}" data-ctx-filter="${k}"${dropAttr}>${dot}${label} <span style="opacity:0.65">${cnt}</span></button>`;
   }).join('');
 
+  const scopedTasks = activeContextFilter === 'all'
+    ? tasks
+    : tasks.filter(t => (t.context || '미분류') === activeContextFilter);
+  const scopedPrioCount = scopedTasks.filter(t => t.priority).length;
+  const prioPillBtn = (tasks.some(t => t.priority) || ctxPriorityOnly)
+    ? `<button type="button" class="ctx-pill prio-pill${ctxPriorityOnly ? ' active' : ''}" id="btnCtxPriorityOnly">★ 중요 <span style="opacity:0.75">${scopedPrioCount}</span></button>`
+    : '';
+
   const unassignedCnt = counts['미분류'] || 0;
   const autoTagBtn = unassignedCnt > 0
     ? `<button type="button" class="ctx-pill auto-btn" id="btnAutoTagAll">✦ 미분류 ${unassignedCnt}건 자동 분류</button>`
@@ -1115,8 +1128,12 @@ function renderContextsCanvas() {
   let cardsHtml = '';
 
   for (const key of buckets) {
-    const list = tasks.filter(t => (t.context || '미분류') === key);
-    if (key === '미분류' && list.length === 0 && activeContextFilter === 'all') continue;
+    const rawList = tasks.filter(t => (t.context || '미분류') === key);
+    if (key === '미분류' && rawList.length === 0 && activeContextFilter === 'all') continue;
+    const prioCnt = rawList.filter(t => t.priority).length;
+    const filteredList = ctxPriorityOnly ? rawList.filter(t => t.priority) : rawList;
+    if (ctxPriorityOnly && activeContextFilter === 'all' && filteredList.length === 0) continue;
+    const list = sortPriorityFirst(filteredList, t => t.priority);
     const def = CONTEXT_MAP[key];
     const isHere = defCtx && defCtx === key;
     const dot = def ? def.dot : 'var(--bw-syntax)';
@@ -1129,8 +1146,9 @@ function renderContextsCanvas() {
       const glyphCls = t.priority ? 'priority' : '';
       const srcLabel = t.sourceGroup === 'daily' ? t.sourceName : t.sourceTitle;
       const chipHtml = buildContextChipHtml(t.context, t.lineIndex, t.suggested, t.path);
+      const prioBtnHtml = `<button type="button" class="prio-toggle-btn${t.priority ? ' active' : ''}" data-ctx-prio-path="${escapeAttr(t.path)}" data-ctx-prio-line="${t.lineIndex}" aria-pressed="${t.priority ? 'true' : 'false'}" title="${t.priority ? '중요 표시 해제' : '중요 할 일(*)로 지정'}">${t.priority ? '★' : '☆'}</button>`;
       return (
-        `<div class="ctx-row">` +
+        `<div class="ctx-row${t.priority ? ' is-priority' : ''}">` +
           `<span class="glyph ctx-draggable ${glyphCls}" draggable="true" data-drag-path="${escapeAttr(t.path)}" data-drag-line="${t.lineIndex}" data-drag-ctx="${escapeAttr(t.context || '')}" data-ctx-toggle-path="${escapeAttr(t.path)}" data-ctx-toggle-line="${t.lineIndex}" title="클릭: 완료 처리 · 드래그: 영역 이동">${glyph}</span>` +
           `<div class="ctx-row-main">` +
             `<div class="ctx-row-text">${renderInline(t.cleanText, { currentPath: t.path, isGithubMode: IS_GITHUB_MODE })}</div>` +
@@ -1139,34 +1157,46 @@ function renderContextsCanvas() {
               (!t.context && t.suggested ? `<span>추천: @${escapeHtml(t.suggested)}</span>` : '') +
             `</div>` +
           `</div>` +
-          chipHtml +
+          prioBtnHtml + chipHtml +
         `</div>`
       );
-    }).join('') : `<div class="ctx-empty">할 일이 없습니다.</div>`;
+    }).join('') : `<div class="ctx-empty">${ctxPriorityOnly ? '중요 표시된 할 일이 없습니다.' : '할 일이 없습니다.'}</div>`;
 
     const quickAdd = def
-      ? `<div class="ctx-quick-add"><span style="color:${dot};font-weight:600">+</span><input data-ctx-add="${key}" placeholder="${def.label} 할 일 추가 후 Enter (오늘 데일리에 저장)..." /></div>`
+      ? `<div class="ctx-quick-add"><span style="color:${dot};font-weight:600">+</span><button type="button" class="ctx-add-prio" data-ctx-add-prio="${key}" aria-pressed="false" title="중요 할 일(*)로 추가 전환">☆</button><input data-ctx-add="${key}" placeholder="${def.label} 할 일 추가 후 Enter (오늘 데일리에 저장)..." /></div>`
       : '';
 
     cardsHtml +=
       `<div class="ctx-card${isHere ? ' is-here' : ''}${def ? ` ctx-tone ${def.cls}` : ''}" data-ctx-drop="${def ? key : ''}">` +
         `<div class="ctx-card-head">` +
           `<span class="ctx-card-title"><span class="nav-ctx-dot" style="background:${dot};margin-right:0"></span>${title}${hereTag}<span class="ctx-card-desc">${escapeHtml(desc)}</span></span>` +
-          `<span class="nav-badge">${list.length}</span>` +
+          `<span class="ctx-card-badges">${prioCnt > 0 ? `<span class="prio-cnt-badge" title="중요 할 일 ${prioCnt}건">★ ${prioCnt}</span>` : ''}<span class="nav-badge">${list.length}</span></span>` +
         `</div>` +
         rowsHtml + quickAdd +
       `</div>`;
+  }
+
+  if (ctxPriorityOnly && !cardsHtml) {
+    cardsHtml = `<div class="ctx-card"><div class="ctx-empty">중요 표시된 할 일이 없습니다. <button type="button" class="ctx-src-link" id="btnResetCtxPrio">전체 할 일 보기</button></div></div>`;
   }
 
   canvas.innerHTML =
     `<div class="blk focused">` +
       `<h1 class="h1"><span class="hash">#</span>영역별 할 일</h1>` +
       `<p class="p doc-subtitle">${subtitle}</p>` +
-      `<div class="ctx-bar">${filterBar}${autoTagBtn}</div>` +
+      `<div class="ctx-bar">${filterBar}${prioPillBtn}${autoTagBtn}</div>` +
     `</div>` + cardsHtml;
 
   canvas.querySelectorAll('[data-ctx-filter]').forEach(btn => {
-    btn.addEventListener('click', () => openContextsView(btn.dataset.ctxFilter));
+    btn.addEventListener('click', () => openContextsView(btn.dataset.ctxFilter, { keepPriorityFilter: true }));
+  });
+  document.getElementById('btnCtxPriorityOnly')?.addEventListener('click', () => {
+    ctxPriorityOnly = !ctxPriorityOnly;
+    renderContextsCanvas();
+  });
+  document.getElementById('btnResetCtxPrio')?.addEventListener('click', () => {
+    ctxPriorityOnly = false;
+    renderContextsCanvas();
   });
   document.getElementById('btnAutoTagAll')?.addEventListener('click', async () => {
     const n = await autoTagScope('');
@@ -1175,6 +1205,28 @@ function renderContextsCanvas() {
   });
   canvas.querySelectorAll('[data-jump-file]').forEach(btn => {
     btn.addEventListener('click', e => { e.stopPropagation(); openFile(btn.dataset.jumpFile); });
+  });
+  canvas.querySelectorAll('[data-ctx-prio-path]').forEach(btn => {
+    btn.addEventListener('dblclick', e => e.stopPropagation());
+    btn.addEventListener('click', async e => {
+      e.stopPropagation();
+      const p = btn.dataset.ctxPrioPath;
+      const idx = Number(btn.dataset.ctxPrioLine);
+      await withFileLock(p, async () => {
+        const raw = storage.filesMap.get(p);
+        if (typeof raw !== 'string') return;
+        const arr = raw.split(/\r?\n/);
+        const nextLine = togglePriorityLine(arr[idx]);
+        if (!nextLine) return;
+        const becamePrio = parseBulletLine(nextLine)?.kind === 'priority';
+        arr[idx] = nextLine;
+        const r = await persistFile(p, arr.join('\n'), { commitMsg: 'bujo: toggle priority' });
+        if (r.ok) {
+          showToast(becamePrio ? '중요 할 일(*)로 표시했습니다.' : '중요 표시를 해제했습니다.');
+          renderContextsCanvas();
+        }
+      });
+    });
   });
   canvas.querySelectorAll('[data-ctx-toggle-path]').forEach(el => {
     el.addEventListener('click', async e => {
@@ -1200,19 +1252,31 @@ function renderContextsCanvas() {
     await moveTaskToContext({ path: taskPath, lineIndex: lineIdx, fromCtx: '__force__' }, newCtx);
   });
 
+  canvas.querySelectorAll('[data-ctx-add-prio]').forEach(btn => {
+    btn.addEventListener('click', e => {
+      e.stopPropagation();
+      const nextActive = !btn.classList.contains('active');
+      btn.classList.toggle('active', nextActive);
+      btn.setAttribute('aria-pressed', nextActive ? 'true' : 'false');
+      btn.textContent = nextActive ? '★' : '☆';
+    });
+  });
+
   canvas.querySelectorAll('[data-ctx-add]').forEach(inp => {
     inp.addEventListener('keydown', async e => {
       if (e.key === 'Enter' && inp.value.trim()) {
         const ctxKey = inp.dataset.ctxAdd;
+        const prioBtn = inp.closest('.ctx-quick-add')?.querySelector('.ctx-add-prio');
+        const isPrio = Boolean(prioBtn && prioBtn.classList.contains('active'));
         const today = storage.lastTreeInfo.today || todayStr();
-        const line = setLineContextTag(`- [ ] ${inp.value.trim()}`, ctxKey);
+        const line = setLineContextTag(`- [ ] ${isPrio ? '* ' : ''}${inp.value.trim()}`, ctxKey);
         const r = await appendEntryToFile(`bujo/daily/${today}.md`, [line], {
           secRegex: /^할\s*일$/, fallbackHeading: '## 할 일',
           createTemplateFn: () => newDailyTemplate(today)
         });
         if (r.ok) {
           inp.value = '';
-          showToast(`오늘 데일리에 @${ctxKey} 항목 추가됨`);
+          showToast(`오늘 데일리에 @${ctxKey}${isPrio ? ' 중요' : ''} 항목 추가됨`);
           renderContextsCanvas();
         }
       }
@@ -1320,6 +1384,10 @@ function renderCanvas() {
       ? buildContextChipHtml(ctxTag, lineIdx, suggested, currentPath)
       : '';
 
+    const isPriority = b.kind === 'priority';
+    const prioToggleHtml = (!currentReadonly && (b.kind === 'todo' || b.kind === 'priority') && displayRaw.trim())
+      ? `<button type="button" class="prio-toggle-btn${isPriority ? ' active' : ''}" data-prio-line="${lineIdx}" aria-pressed="${isPriority ? 'true' : 'false'}" title="${isPriority ? '중요 표시 해제' : '중요 할 일(*)로 지정'}">${isPriority ? '★' : '☆'}</button>`
+      : '';
     const microHtml = (!currentReadonly && (b.kind === 'todo' || b.kind === 'priority') && displayRaw.trim())
       ? `<span class="item-micro"><button type="button" class="micro-btn" data-cancel-line="${lineIdx}" title="의식적 취소 (~)">~ 취소</button></span>`
       : '';
@@ -1353,10 +1421,10 @@ function renderCanvas() {
     const glyphTitle = canDragCtx ? '클릭: 완료 전환 · 드래그: 영역 이동' : '클릭해 상태 전환';
 
     return wrapBlk(
-      `<div class="item" style="margin-left:${pad - 8}px" data-line="${lineIdx}">` +
+      `<div class="item${isPriority ? ' is-priority' : ''}" style="margin-left:${pad - 8}px" data-line="${lineIdx}">` +
         `<span class="glyph ${glyphCls}"${dragAttrs} data-toggle-line="${lineIdx}" title="${glyphTitle}">${b.glyph}</span>` +
         `<span class="item-text ${stateCls}" data-edit-line="${lineIdx}">${emptyPlaceholder}</span>` +
-        ctxChipHtml + microHtml + triageHtml +
+        prioToggleHtml + ctxChipHtml + microHtml + triageHtml +
       `</div>` + previews
     );
   };
@@ -1455,14 +1523,22 @@ function renderCanvas() {
             const lbl = def ? formatAtLabelHtml(def.key, def.cls) : '미분류';
             barPills.push(`<button type="button" class="ctx-pill${toneCls}${docContextFilter === k ? ' active' : ''}" data-doc-ctx-filter="${k}" data-ctx-drop="${def ? k : ''}">${dot}${lbl} ${presentCounts[k]}</button>`);
           }
+          const ctxFiltered = docContextFilter === 'all'
+            ? todoEntries
+            : todoEntries.filter(e => (e.ctx || '미분류') === docContextFilter);
+          const totalPrioCnt = nonEmpty.filter(e => e.b.kind === 'priority').length;
+          const scopedPrioCnt = ctxFiltered.filter(e => e.b.text.trim() && e.b.kind === 'priority').length;
+          if (totalPrioCnt > 0 || docPriorityOnly) {
+            barPills.push(`<button type="button" class="ctx-pill prio-pill${docPriorityOnly ? ' active' : ''}" data-toggle-doc-prio="1">★ 중요 ${scopedPrioCnt}</button>`);
+          }
           if (!currentReadonly && untaggedCnt > 0) {
             barPills.push(`<button type="button" class="ctx-pill auto-btn" data-doc-auto-tag="1">✦ 자동 분류 (${untaggedCnt})</button>`);
           }
           html += wrapBlk(`<div class="ctx-bar">${barPills.join('')}</div>`);
 
-          const filtered = docContextFilter === 'all'
-            ? todoEntries
-            : todoEntries.filter(e => (e.ctx || '미분류') === docContextFilter);
+          const filtered = docPriorityOnly
+            ? ctxFiltered.filter(e => e.b.kind === 'priority')
+            : ctxFiltered;
 
           const renderEntryWithChildren = (entry) => {
             let out = renderBulletItemHtml(entry.idx, entry.b);
@@ -1471,20 +1547,32 @@ function renderCanvas() {
           };
 
           if (docGroupByContext && hasAnyTag) {
+            let renderedAny = false;
             for (const k of getOrderedContextKeys(defCtx, true)) {
-              const grp = filtered.filter(e => e.b.text.trim() && (e.ctx || '미분류') === k);
-              if (!grp.length) continue;
+              const rawGrp = filtered.filter(e => e.b.text.trim() && (e.ctx || '미분류') === k);
+              if (!rawGrp.length) continue;
+              renderedAny = true;
+              const grp = sortPriorityFirst(rawGrp, e => e.b.kind === 'priority');
+              const grpPrioCnt = grp.filter(e => e.b.kind === 'priority').length;
               const def = CONTEXT_MAP[k];
               const dot = def ? def.dot : 'var(--bw-syntax)';
               const toneCls = def ? ` ctx-tone ${def.cls}` : '';
               const lbl = def ? formatAtLabelHtml(def.key, def.cls) : '미분류';
               const here = defCtx === k ? `<span class="nav-here">여기</span>` : '';
-              let grpHtml = wrapBlk(`<div class="ctx-subhead${toneCls}"><span class="nav-ctx-dot" style="background:${dot};margin-right:0"></span><span>${lbl}</span>${here}<span class="cnt">${grp.length}</span></div>`);
+              let grpHtml = wrapBlk(`<div class="ctx-subhead${toneCls}"><span class="nav-ctx-dot" style="background:${dot};margin-right:0"></span><span>${lbl}</span>${here}${grpPrioCnt > 0 ? `<span class="prio-cnt-badge">★ ${grpPrioCnt}</span>` : ''}<span class="cnt">${grp.length}</span></div>`);
               for (const item of grp) grpHtml += renderEntryWithChildren(item);
               html += `<div class="ctx-group-zone${toneCls}" data-ctx-drop="${def ? k : ''}">${grpHtml}</div>`;
             }
+            if (!renderedAny && docPriorityOnly) {
+              html += wrapBlk('<div class="ctx-empty">중요 표시된 할 일이 없습니다. 할 일 우측의 ☆ 버튼으로 지정할 수 있습니다.</div>');
+            }
           } else {
-            for (const item of filtered) html += renderEntryWithChildren(item);
+            const sorted = sortPriorityFirst(filtered, e => e.b.kind === 'priority');
+            if (!sorted.length && docPriorityOnly) {
+              html += wrapBlk('<div class="ctx-empty">중요 표시된 할 일이 없습니다. 할 일 우측의 ☆ 버튼으로 지정할 수 있습니다.</div>');
+            } else {
+              for (const item of sorted) html += renderEntryWithChildren(item);
+            }
           }
           i = secEnd;
           continue;
@@ -1570,6 +1658,13 @@ function bindCanvasInteractions(canvas, docTitleText) {
     btn.addEventListener('click', e => {
       e.stopPropagation();
       docContextFilter = btn.dataset.docCtxFilter;
+      renderCanvas();
+    });
+  });
+  canvas.querySelectorAll('[data-toggle-doc-prio]').forEach(btn => {
+    btn.addEventListener('click', e => {
+      e.stopPropagation();
+      docPriorityOnly = !docPriorityOnly;
       renderCanvas();
     });
   });
@@ -1665,6 +1760,27 @@ function bindCanvasInteractions(canvas, docTitleText) {
       const idx = Number(el.dataset.toggleLine);
       const next = setBulletStatusAndMove(currentContent.split(/\r?\n/), idx);
       if (next) { await saveNow(next.join('\n'), 'bujo: toggle status'); renderCanvas(); }
+    });
+  });
+
+  // Toggle priority (*)
+  canvas.querySelectorAll('[data-prio-line]').forEach(btn => {
+    btn.addEventListener('dblclick', e => e.stopPropagation());
+    btn.addEventListener('click', async e => {
+      e.stopPropagation();
+      const idx = Number(btn.dataset.prioLine);
+      await withFileLock(currentPath, async () => {
+        const arr = currentContent.split(/\r?\n/);
+        const nextLine = togglePriorityLine(arr[idx]);
+        if (!nextLine) return;
+        const becamePrio = parseBulletLine(nextLine)?.kind === 'priority';
+        arr[idx] = nextLine;
+        const r = await saveNow(arr.join('\n'), 'bujo: toggle priority');
+        if (r?.ok) {
+          renderCanvas();
+          showToast(becamePrio ? '중요 할 일(*)로 표시했습니다.' : '중요 표시를 해제했습니다.');
+        }
+      });
     });
   });
 
@@ -1794,6 +1910,7 @@ function bindCanvasInteractions(canvas, docTitleText) {
       e.stopPropagation();
       sIdx = (sIdx + 1) % syms.length;
       btn.textContent = syms[sIdx].glyph;
+      btn.classList.toggle('is-priority', syms[sIdx].key === 'priority');
       if (ctxBtn) ctxBtn.style.display = (syms[sIdx].key === 'todo' || syms[sIdx].key === 'priority') ? '' : 'none';
     });
 

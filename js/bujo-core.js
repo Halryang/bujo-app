@@ -191,13 +191,13 @@ export function extractTitleFromContent(content, fallback) {
 // ============================================================
 export function parseBulletLine(line) {
   let m;
-  if ((m = line.match(/^(\s*)- \[x\]\s*\*\s+(?!\*)(.*)$/i))) return { kind: 'done', priority: true, glyph: '×', cls: 'done', indent: m[1], text: m[2] };
+  if ((m = line.match(/^(\s*)- \[x\]\s*\*\s+(.*)$/i))) return { kind: 'done', priority: true, glyph: '×', cls: 'done', indent: m[1], text: m[2] };
   if ((m = line.match(/^(\s*)- \[x\]\s*(.*)$/i)))       return { kind: 'done', priority: false, glyph: '×', cls: 'done', indent: m[1], text: m[2] };
-  if ((m = line.match(/^(\s*)- \[~\]\s*\*\s+(?!\*)(.*)$/)))   return { kind: 'canceled', priority: true, glyph: '~', cls: 'canceled', indent: m[1], text: m[2] };
+  if ((m = line.match(/^(\s*)- \[~\]\s*\*\s+(.*)$/)))   return { kind: 'canceled', priority: true, glyph: '~', cls: 'canceled', indent: m[1], text: m[2] };
   if ((m = line.match(/^(\s*)- \[~\]\s*(.*)$/)))        return { kind: 'canceled', priority: false, glyph: '~', cls: 'canceled', indent: m[1], text: m[2] };
   if ((m = line.match(/^(\s*)- \[ \]\s*>\s*(.*)$/)))    return { kind: 'migrated', priority: false, glyph: '>', cls: 'migrated', indent: m[1], text: m[2] };
   if ((m = line.match(/^(\s*)- \[ \]\s*<\s*(.*)$/)))    return { kind: 'scheduled', priority: false, glyph: '<', cls: 'migrated', indent: m[1], text: m[2] };
-  if ((m = line.match(/^(\s*)- \[ \]\s*\*\s+(?!\*)(.*)$/)))   return { kind: 'priority', priority: true, glyph: '*', cls: 'priority', indent: m[1], text: m[2] };
+  if ((m = line.match(/^(\s*)- \[ \]\s*\*\s+(.*)$/)))   return { kind: 'priority', priority: true, glyph: '*', cls: 'priority', indent: m[1], text: m[2] };
   if ((m = line.match(/^(\s*)- \[ \]\s*(?:•\s*)?(.*)$/))) return { kind: 'todo', priority: false, glyph: '•', cls: '', indent: m[1], text: m[2] };
   if ((m = line.match(/^(\s*)- `○`\s*(.*)$/)) || (m = line.match(/^(\s*)- ○\s*(.*)$/))) return { kind: 'event', priority: false, glyph: '○', cls: 'event', indent: m[1], text: m[2] };
   if ((m = line.match(/^(\s*)- `–`\s*(.*)$/)) || (m = line.match(/^(\s*)- [–-]\s+(.*)$/))) return { kind: 'note', priority: false, glyph: '–', cls: 'note', indent: m[1], text: m[2] };
@@ -241,6 +241,22 @@ export function cycleBulletLine(line) {
     return formatBulletLine(b, { kind: b.priority ? 'priority' : 'todo' });
   }
   return line;
+}
+
+export function togglePriorityLine(line) {
+  const b = parseBulletLine(line);
+  if (!b) return null;
+  if (b.kind === 'todo') {
+    return formatBulletLine(b, { kind: 'priority', priority: true });
+  }
+  if (b.kind === 'priority') {
+    return formatBulletLine(b, { kind: 'todo', priority: false });
+  }
+  return null;
+}
+
+export function sortPriorityFirst(items, isPriorityFn = (x) => Boolean(x?.priority)) {
+  return items.slice().sort((a, b) => Number(Boolean(isPriorityFn(b))) - Number(Boolean(isPriorityFn(a))));
 }
 
 export function findEnclosingH2(arr, lineIdx) {
@@ -550,6 +566,7 @@ export function buildVaultSummary(filesMap, metaMap, today = todayStr()) {
 
   // Aggregate contexts across inbox, recent 30 dailies, recent 3 monthlies, and tagged collections
   const counts = { '직장': 0, '집': 0, '외출': 0, '어디서나': 0, '미분류': 0, total: 0 };
+  const priorityCounts = { '직장': 0, '집': 0, '외출': 0, '어디서나': 0, '미분류': 0, total: 0 };
   const contextTasks = [];
   const contextPaths = [
     ...inbox.map(x => x.path),
@@ -564,6 +581,10 @@ export function buildVaultSummary(filesMap, metaMap, today = todayStr()) {
       const bucket = t.context || '미분류';
       counts[bucket] = (counts[bucket] || 0) + 1;
       counts.total++;
+      if (t.priority) {
+        priorityCounts[bucket] = (priorityCounts[bucket] || 0) + 1;
+        priorityCounts.total++;
+      }
       contextTasks.push(t);
     }
   }
@@ -588,6 +609,7 @@ export function buildVaultSummary(filesMap, metaMap, today = todayStr()) {
     collections,
     weekly,
     contextCounts: counts,
+    contextPriorityCounts: priorityCounts,
     contextTasks,
     migrationTasks
   };
