@@ -341,6 +341,76 @@
   </div>
 </div>
 
+<!-- Habit Add / Edit Modal -->
+<div class="modal-overlay" id="habitModal">
+  <div class="modal-card" style="max-width:420px">
+    <div class="modal-head">
+      <h2 id="habitModalTitle">습관 추가</h2>
+      <button type="button" class="modal-close" id="btnHabitClose">×</button>
+    </div>
+    <div class="modal-body">
+      <div class="field">
+        <label for="hEmojiInput">이모지</label>
+        <div class="habit-emoji-picker">
+          <input id="hEmojiInput" class="habit-emoji-inp" maxlength="8" placeholder="🙏" autocomplete="off" />
+          <div class="habit-emoji-presets" id="hEmojiPresets">
+            <button type="button" class="habit-preset-btn" data-emoji="🙏">🙏</button>
+            <button type="button" class="habit-preset-btn" data-emoji="📖">📖</button>
+            <button type="button" class="habit-preset-btn" data-emoji="💪">💪</button>
+            <button type="button" class="habit-preset-btn" data-emoji="📚">📚</button>
+            <button type="button" class="habit-preset-btn" data-emoji="✍️">✍️</button>
+            <button type="button" class="habit-preset-btn" data-emoji="🏃">🏃</button>
+            <button type="button" class="habit-preset-btn" data-emoji="💧">💧</button>
+            <button type="button" class="habit-preset-btn" data-emoji="🧘">🧘</button>
+            <button type="button" class="habit-preset-btn" data-emoji="💊">💊</button>
+            <button type="button" class="habit-preset-btn" data-emoji="🎯">🎯</button>
+          </div>
+        </div>
+      </div>
+      <div class="field">
+        <label for="hNameInput">습관 이름</label>
+        <input id="hNameInput" maxlength="24" placeholder="예: 스트레칭, 영어 10분" autocomplete="off" />
+      </div>
+      <div class="field gh-row-2">
+        <div>
+          <label for="hRuleSelect">주기</label>
+          <select id="hRuleSelect">
+            <option value="daily">매일</option>
+            <option value="mon-sat">월~토 (일요일 자동 휴무)</option>
+            <option value="mon-fri">월~금 (주말 자동 휴무)</option>
+            <option value="weekly">주 N회 (유연 목표)</option>
+          </select>
+        </div>
+        <div id="hWeeklyTargetWrap" style="display:none">
+          <label for="hWeeklyTarget">횟수</label>
+          <select id="hWeeklyTarget">
+            <option value="1">주 1회</option>
+            <option value="2">주 2회</option>
+            <option value="3" selected>주 3회</option>
+            <option value="4">주 4회</option>
+            <option value="5">주 5회</option>
+            <option value="6">주 6회</option>
+          </select>
+        </div>
+      </div>
+      <div class="field">
+        <label for="hAutoSelect">반자동 연동 (선택)</label>
+        <select id="hAutoSelect">
+          <option value="">사용 안 함 (수동 탭)</option>
+          <option value="qt">QT 묵상 기록 감지 시 자동 체크</option>
+          <option value="pm">데일리 메모·회고 작성 시 자동 체크</option>
+        </select>
+      </div>
+      <p class="habit-modal-hint" id="hCountHint"></p>
+    </div>
+    <div class="modal-foot">
+      <button type="button" class="gh-btn danger" id="btnHabitDelete" style="display:none">삭제</button>
+      <button type="button" class="gh-btn" id="btnHabitCancel">취소</button>
+      <button type="button" class="gh-btn primary" id="btnHabitSave">저장</button>
+    </div>
+  </div>
+</div>
+
 <!-- In-App Confirm / Prompt Dialog (iOS/iPadOS Standalone PWA Safe) -->
 <div class="modal-overlay" id="dialogModal">
   <div class="modal-card" style="max-width:400px">

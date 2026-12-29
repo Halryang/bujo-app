@@ -1,6 +1,6 @@
 // Atomic-precached network-first service worker for BuJo PWA.
 // Cleans old caches on activate, normalizes shell query-string keys, and bypasses /api/.
-const CACHE_NAME = 'bujo-shell-202612300048';
+const CACHE_NAME = 'bujo-shell-202612300124';
 const CORE_ASSETS = [
   './',
   './index.html',
@@ -10,6 +10,7 @@ const CORE_ASSETS = [
   './icon-512.png',
   './js/app.js',
   './js/bujo-core.js',
+  './js/habits.js',
   './js/storage.js',
   './js/markdown.js',
   './js/media.js'

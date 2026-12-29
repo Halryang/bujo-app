@@ -1,6 +1,8 @@
 // Single source of truth for Bullet Journal parsing, formatting, templates,
 // context tagging, migration logic, and vault search.
 
+import { carryHabitsForNewMonth } from './habits.js';
+
 export const CONTEXT_DEFS = [
   { key: '직장', label: '@직장', title: '직장', desc: '사무실 · 업무', cls: 'ctx-work', dot: 'var(--bw-accent)' },
   { key: '집', label: '@집', title: '집', desc: '집 · 개인 · 가족', cls: 'ctx-home', dot: 'var(--bw-green)' },
@@ -191,6 +193,7 @@ export function extractTitleFromContent(content, fallback) {
 // ============================================================
 export function parseBulletLine(line) {
   let m;
+  if ((m = line.match(/^(\s*)- \[habit\]\s+(.*)$/i)))    return { kind: 'habit', priority: false, glyph: '•', cls: 'note', indent: m[1], text: m[2] };
   if ((m = line.match(/^(\s*)- \[x\]\s*\*\s+(.*)$/i))) return { kind: 'done', priority: true, glyph: '×', cls: 'done', indent: m[1], text: m[2] };
   if ((m = line.match(/^(\s*)- \[x\]\s*(.*)$/i)))       return { kind: 'done', priority: false, glyph: '×', cls: 'done', indent: m[1], text: m[2] };
   if ((m = line.match(/^(\s*)- \[~\]\s*\*\s+(.*)$/)))   return { kind: 'canceled', priority: true, glyph: '~', cls: 'canceled', indent: m[1], text: m[2] };
@@ -393,10 +396,11 @@ export function extractFutureItemsForMonth(futureContent, ym) {
   return items;
 }
 
-export function newMonthlyTemplate(ym, futureContent = '') {
+export function newMonthlyTemplate(ym, futureContent = '', prevMonthlyContent = '') {
   const [y, m] = ym.split('-');
   const pulled = extractFutureItemsForMonth(futureContent, ym);
   const scheduleBlock = pulled.length ? pulled.join('\n') : '- `○` ';
+  const habitLines = carryHabitsForNewMonth(prevMonthlyContent);
   return (
     `# ${y}년 ${Number(m)}월 월간 로그\n\n` +
     `> ← [목차](index.md) | [퓨처 로그](future.md)\n\n` +
@@ -407,7 +411,7 @@ export function newMonthlyTemplate(ym, futureContent = '') {
     `## 이달의 할 일\n\n` +
     `- [ ] \n\n` +
     `## 이달의 습관\n\n` +
-    `- \`–\` QT · 운동 · 독서 · PM 회고\n\n` +
+    `${habitLines.join('\n')}\n\n` +
     `## 월말 회고\n\n` +
     `- \`–\` \n`
   );
