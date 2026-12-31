@@ -99,9 +99,13 @@ export class BuJoStorage {
       token: this._ls.getItem('bw_gh_token') || '',
       defaultContext: this._ls.getItem('bw_gh_defctx') ?? '',
       commitEmail: this._ls.getItem('bw_gh_email') || '',
+      autoCommitEmail: this._ls.getItem('bw_gh_auto_email') || '',
+      autoCommitName: this._ls.getItem('bw_gh_auto_name') || '',
+      autoCommitRepo: this._ls.getItem('bw_gh_auto_repo') || '',
       lastHeadSha: '',
       blobCache: new Map() // blobSha -> utf8 text
     };
+    this._identityPromise = null;
 
     // External preview opt-out setting (defaults to enabled unless user turns off)
     this.externalPreviewEnabled = this._ls.getItem('bw_ext_preview') !== '0';
@@ -177,13 +181,25 @@ export class BuJoStorage {
   }
 
   saveGhConfig({ repo, branch, token, defaultContext, commitEmail }) {
-    this.gh.repo = String(repo || '').trim();
+    const nextRepo = String(repo || '').trim();
+    const nextToken = String(token || '').trim();
+    const repoOrTokenChanged = (nextRepo !== this.gh.repo) || (nextToken !== this.gh.token);
+    this.gh.repo = nextRepo;
     this.gh.branch = String(branch || 'main').trim() || 'main';
-    this.gh.token = String(token || '').trim();
+    this.gh.token = nextToken;
     this.gh.defaultContext = String(defaultContext || '').trim();
     if (commitEmail !== undefined) {
       this.gh.commitEmail = String(commitEmail || '').trim();
       this._ls.setItem('bw_gh_email', this.gh.commitEmail);
+    }
+    if (repoOrTokenChanged) {
+      this.gh.autoCommitEmail = '';
+      this.gh.autoCommitName = '';
+      this.gh.autoCommitRepo = '';
+      this._ls.removeItem('bw_gh_auto_email');
+      this._ls.removeItem('bw_gh_auto_name');
+      this._ls.removeItem('bw_gh_auto_repo');
+      this._identityPromise = null;
     }
     this._ls.setItem('bw_gh_repo', this.gh.repo);
     this._ls.setItem('bw_gh_branch', this.gh.branch);
@@ -204,13 +220,20 @@ export class BuJoStorage {
     this._ls.removeItem('bw_gh_repo');
     this._ls.removeItem('bw_gh_defctx');
     this._ls.removeItem('bw_gh_email');
+    this._ls.removeItem('bw_gh_auto_email');
+    this._ls.removeItem('bw_gh_auto_name');
+    this._ls.removeItem('bw_gh_auto_repo');
     this._ls.removeItem('bw_gh_blobs_v2');
     this._ls.removeItem('bw_gh_blobs_v1');
     this.gh.token = '';
     this.gh.repo = '';
     this.gh.defaultContext = '';
     this.gh.commitEmail = '';
+    this.gh.autoCommitEmail = '';
+    this.gh.autoCommitName = '';
+    this.gh.autoCommitRepo = '';
     this.gh.lastHeadSha = '';
+    this._identityPromise = null;
     this.gh.blobCache.clear();
     this.clearAssetUrls();
     this.filesMap.clear();
@@ -337,14 +360,111 @@ export class BuJoStorage {
     const sha = await this.ghGetHeadSha(override);
     if (!sha) throw new Error('저장소 또는 브랜치를 찾을 수 없습니다.');
     if (!override) this.gh.lastHeadSha = sha;
+    // Best-effort prefetch of GitHub noreply commit identity so mobile commits never leak real email
+    this.ensureCommitIdentity(override || undefined).catch((err) => console.debug('[storage] noreply identity prefetch:', err));
     return sha;
   }
 
+  getEffectiveCommitEmail() {
+    const manual = String(this.gh.commitEmail || '').trim();
+    if (manual && manual.includes('@')) return manual;
+    if (this.gh.autoCommitEmail && this.gh.autoCommitRepo === this.gh.repo) {
+      return this.gh.autoCommitEmail;
+    }
+    const owner = (this.gh.repo || '').split('/')[0]?.trim();
+    return owner ? `${owner}@users.noreply.github.com` : '';
+  }
+
   _buildCommitIdentity() {
-    const email = String(this.gh.commitEmail || '').trim();
-    if (!email || !email.includes('@')) return null;
-    const ownerName = (this.gh.repo || '').split('/')[0] || 'BuJo';
-    return { name: ownerName, email };
+    const manual = String(this.gh.commitEmail || '').trim();
+    const ownerName = (this.gh.repo || '').split('/')[0]?.trim() || 'BuJo';
+    if (manual && manual.includes('@')) {
+      return { name: ownerName, email: manual };
+    }
+    if (this.gh.autoCommitEmail && this.gh.autoCommitRepo === this.gh.repo) {
+      return { name: this.gh.autoCommitName || ownerName, email: this.gh.autoCommitEmail };
+    }
+    if (ownerName && ownerName !== 'BuJo') {
+      return { name: ownerName, email: `${ownerName}@users.noreply.github.com` };
+    }
+    return null;
+  }
+
+  _saveAutoIdentity(repo, login, id) {
+    const cleanLogin = String(login || '').trim();
+    const cleanId = Number(id);
+    if (!cleanLogin || !Number.isFinite(cleanId) || cleanId <= 0) return null;
+    const email = `${cleanId}+${cleanLogin}@users.noreply.github.com`;
+    if (repo === this.gh.repo) {
+      this.gh.autoCommitEmail = email;
+      this.gh.autoCommitName = cleanLogin;
+      this.gh.autoCommitRepo = repo;
+      try {
+        this._ls.setItem('bw_gh_auto_email', email);
+        this._ls.setItem('bw_gh_auto_name', cleanLogin);
+        this._ls.setItem('bw_gh_auto_repo', repo);
+      } catch (err) {
+        console.debug('[storage] persist auto noreply email failed:', err);
+      }
+    }
+    return { name: cleanLogin, email };
+  }
+
+  async ensureCommitIdentity(override = null) {
+    const manual = String(this.gh.commitEmail || '').trim();
+    if (!override && manual && manual.includes('@')) {
+      return this._buildCommitIdentity();
+    }
+    const targetRepo = String(override?.repo || this.gh.repo || '').trim();
+    const targetToken = override?.token !== undefined ? override.token : this.gh.token;
+    if (!override && this.gh.autoCommitEmail && this.gh.autoCommitRepo === targetRepo) {
+      return this._buildCommitIdentity();
+    }
+    if (!targetRepo || !targetToken || !this._isOnline()) {
+      return this._buildCommitIdentity();
+    }
+    if (!override && this._identityPromise) {
+      return this._identityPromise;
+    }
+
+    const resolveTask = (async () => {
+      // 1) Try /user (returns { id, login } for classic & standard fine-grained PATs)
+      try {
+        const res = await this._ghFetch('/user', { tokenOverride: targetToken, suppressAuthPrompt: true });
+        if (res.ok) {
+          const d = await res.json().catch(() => null);
+          if (d?.id && d?.login) {
+            const saved = this._saveAutoIdentity(targetRepo, d.login, d.id);
+            if (saved) return saved;
+          }
+        }
+      } catch (err) {
+        console.debug('[storage] /user noreply lookup skipped:', err?.message || err);
+      }
+
+      // 2) Fallback: /repos/{owner}/{repo} owner metadata (works even with repo-only fine-grained PATs)
+      try {
+        const res = await this._ghFetch(`/repos/${targetRepo}`, { tokenOverride: targetToken, suppressAuthPrompt: true });
+        if (res.ok) {
+          const d = await res.json().catch(() => null);
+          if (d?.owner?.id && d?.owner?.login) {
+            const saved = this._saveAutoIdentity(targetRepo, d.owner.login, d.owner.id);
+            if (saved) return saved;
+          }
+        }
+      } catch (err) {
+        console.debug('[storage] /repos noreply lookup skipped:', err?.message || err);
+      }
+
+      // 3) Guaranteed noreply fallback so GitHub API never falls back to account's real primary email
+      return this._buildCommitIdentity();
+    })();
+
+    if (!override) {
+      this._identityPromise = resolveTask.finally(() => { this._identityPromise = null; });
+      return this._identityPromise;
+    }
+    return resolveTask;
   }
 
   // ============================================================
@@ -375,6 +495,10 @@ export class BuJoStorage {
 
       let headSha = this.gh.lastHeadSha;
       let fetchedHeadSha = '';
+      // Prefetch GitHub noreply commit identity in background so Settings & writes never expose real email
+      if (!this.gh.commitEmail && (!this.gh.autoCommitEmail || this.gh.autoCommitRepo !== this.gh.repo)) {
+        this.ensureCommitIdentity().catch((err) => console.debug('[storage] background noreply lookup:', err));
+      }
       try {
         if (forceRemoteTree || !headSha || this.versionMap.size === 0) {
           fetchedHeadSha = await this.ghGetHeadSha();
@@ -614,7 +738,7 @@ export class BuJoStorage {
         branch: this.gh.branch
       };
       if (knownSha) body.sha = knownSha;
-      const identity = this._buildCommitIdentity();
+      const identity = await this.ensureCommitIdentity();
       if (identity) {
         body.committer = identity;
         body.author = identity;
@@ -802,7 +926,7 @@ export class BuJoStorage {
           sha,
           branch: this.gh.branch
         };
-        const identity = this._buildCommitIdentity();
+        const identity = await this.ensureCommitIdentity();
         if (identity) {
           delBody.committer = identity;
           delBody.author = identity;
@@ -841,7 +965,7 @@ export class BuJoStorage {
         content: base64,
         branch: this.gh.branch
       };
-      const identity = this._buildCommitIdentity();
+      const identity = await this.ensureCommitIdentity();
       if (identity) {
         body.committer = identity;
         body.author = identity;

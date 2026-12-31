@@ -3,7 +3,7 @@
 // - Static shell assets (.css/.js/.png/.json): Stale-While-Revalidate (SWR) for fast mobile startup.
 // - Bypasses /api/ requests and normalizes shell query-string keys.
 
-const CACHE_NAME = 'bujo-shell-901d796b54';
+const CACHE_NAME = 'bujo-shell-44fed99688';
 const HTML_NETWORK_TIMEOUT_MS = 3000;
 
 const CORE_ASSETS = [

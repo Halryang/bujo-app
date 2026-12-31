@@ -522,7 +522,13 @@ export function createModalsController({
     document.getElementById('ghTokenInp').value = storage.gh.token;
     document.getElementById('ghDefCtxInp').value = storage.gh.defaultContext || '';
     const emailEl = document.getElementById('ghCommitEmailInp');
-    if (emailEl) emailEl.value = storage.gh.commitEmail || '';
+    if (emailEl) {
+      emailEl.value = storage.gh.commitEmail || '';
+      const eff = storage.getEffectiveCommitEmail();
+      emailEl.placeholder = eff
+        ? `자동 보호 중: ${eff}`
+        : '비워두면 자동 보호 (id+username@users.noreply.github.com)';
+    }
     const extEl = document.getElementById('ghExtPreviewChk');
     if (extEl) extEl.checked = storage.externalPreviewEnabled;
     document.getElementById('ghErrMsg').textContent = '';
@@ -932,6 +938,7 @@ export function createModalsController({
           storage.saveGhConfig({ repo, branch, token, defaultContext: defCtx, commitEmail });
           storage.setExternalPreviewEnabled(extPreview);
           storage.gh.lastHeadSha = headSha;
+          storage.ensureCommitIdentity().catch((e) => console.debug('[modals] ensureCommitIdentity:', e));
           syncMoreMenuLabels();
           document.getElementById('ghModal').classList.remove('open');
           showToast('GitHub 저장소에 연결되었습니다.');
