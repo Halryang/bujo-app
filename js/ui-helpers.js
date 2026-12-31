@@ -29,7 +29,7 @@ export function setSavePill(txt) {
 }
 
 let toastTimer = null;
-export function showToast(msg, actionLabel, onAction) {
+export function showToast(msg, actionLabel, onAction, durationMs = 4500) {
   const t = document.getElementById('toast');
   const m = document.getElementById('toastMsg');
   const btn = document.getElementById('toastAction');
@@ -45,7 +45,7 @@ export function showToast(msg, actionLabel, onAction) {
   }
   t.classList.add('show');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => t.classList.remove('show'), 4500);
+  toastTimer = setTimeout(() => t.classList.remove('show'), durationMs);
 }
 
 export function openLightbox(src, alt) {

@@ -1,10 +1,16 @@
-// Atomic-precached Service Worker for BuJo PWA.
+// Resilient atomic-precached Service Worker for BuJo PWA.
+// - Precache: bounded concurrency (4) + per-asset timeout & retry; still atomic so mixed old/new JS never activates.
+// - Activation: waits cleanly until the user confirms reload (SKIP_WAITING message), preventing mid-session cache disruption.
 // - HTML / navigation: Network-first with 3s timeout -> instant cached fallback on slow/offline networks.
 // - Static shell assets (.css/.js/.png/.json): Stale-While-Revalidate (SWR) for fast mobile startup.
 // - Bypasses /api/ requests and normalizes shell query-string keys.
 
-const CACHE_NAME = 'bujo-shell-44fed99688';
+const CACHE_NAME = 'bujo-shell-3f1c3b02dc';
 const HTML_NETWORK_TIMEOUT_MS = 3000;
+const PRECACHE_CONCURRENCY = 4;
+const PRECACHE_TIMEOUT_MS = 10000;
+const PRECACHE_RETRIES = 1;
+const PRECACHE_RETRY_DELAY_MS = 500;
 
 const CORE_ASSETS = [
   './',
@@ -28,21 +34,68 @@ const CORE_ASSETS = [
   './js/views.js'
 ];
 
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function fetchWithTimeout(url, timeoutMs, cacheMode = 'no-cache') {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    return await fetch(url, { cache: cacheMode, credentials: 'same-origin', signal: ctrl.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function precacheAsset(cache, asset) {
+  const absUrl = new URL(asset, self.location.href).href;
+  let lastErr = null;
+  for (let attempt = 0; attempt <= PRECACHE_RETRIES; attempt++) {
+    try {
+      const res = await fetchWithTimeout(absUrl, PRECACHE_TIMEOUT_MS, 'reload');
+      if (!res || !res.ok) {
+        throw new Error(`Precache failed: ${asset} (${res ? res.status : 'no-response'})`);
+      }
+      await cache.put(new Request(absUrl), res);
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (attempt < PRECACHE_RETRIES) {
+        await delay(PRECACHE_RETRY_DELAY_MS);
+      }
+    }
+  }
+  throw lastErr || new Error(`Precache failed: ${asset}`);
+}
+
+async function precacheAllAssets(cache, assets) {
+  const queue = assets.slice();
+  const workerCount = Math.max(1, Math.min(PRECACHE_CONCURRENCY, queue.length));
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (queue.length > 0) {
+      const next = queue.shift();
+      if (next) await precacheAsset(cache, next);
+    }
+  });
+  await Promise.all(workers);
+}
+
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME)
-      .then((cache) => Promise.all(
-        CORE_ASSETS.map((asset) => {
-          const absUrl = new URL(asset, self.location.href).href;
-          const req = new Request(absUrl, { cache: 'reload' });
-          return fetch(req).then((res) => {
-            if (!res.ok) throw new Error(`Precache failed: ${asset} (${res.status})`);
-            return cache.put(new Request(absUrl), res);
-          });
-        })
-      ))
-      .then(() => self.skipWaiting())
+      .then((cache) => precacheAllAssets(cache, CORE_ASSETS))
+      .catch(async (err) => {
+        await caches.delete(CACHE_NAME).catch(() => {});
+        throw err;
+      })
   );
+});
+
+self.addEventListener('message', (event) => {
+  if (event.data && event.data.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+  }
 });
 
 self.addEventListener('activate', (event) => {
@@ -52,16 +105,6 @@ self.addEventListener('activate', (event) => {
       .then(() => self.clients.claim())
   );
 });
-
-async function fetchWithTimeout(url, timeoutMs) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-  try {
-    return await fetch(url, { cache: 'no-cache', credentials: 'same-origin', signal: ctrl.signal });
-  } finally {
-    clearTimeout(timer);
-  }
-}
 
 async function networkFirstHtml(reqUrl, cacheKey) {
   const cache = await caches.open(CACHE_NAME);

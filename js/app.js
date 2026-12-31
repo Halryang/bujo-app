@@ -950,20 +950,64 @@ function handleIncomingShareParams() {
   modals.openComposeModal({ tab: 'quick', prefillText: prefill, preferredTarget: preferred });
 }
 
-// Service Worker Registration (PWA mode only)
+// Service Worker Registration (PWA mode only, deferred waiting activation)
 const IS_LOCALHOST = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname);
 if ('serviceWorker' in navigator && location.protocol !== 'file:' && !IS_LOCALHOST) {
   const hadController = Boolean(navigator.serviceWorker.controller);
-  let swReloadPrompted = false;
+  let swSkipRequested = false;
+  let swReloading = false;
+  let promptedWorker = null;
+
+  const promptWaitingSw = (worker, { force = false } = {}) => {
+    if (!worker || !navigator.serviceWorker.controller) return;
+    if (!force && promptedWorker === worker) return;
+    promptedWorker = worker;
+    showToast('새 버전이 준비되었습니다.', '새로고침', () => {
+      swSkipRequested = true;
+      worker.postMessage({ type: 'SKIP_WAITING' });
+    }, 10000);
+  };
+
   navigator.serviceWorker.addEventListener('controllerchange', () => {
-    if (!hadController || swReloadPrompted) return;
-    swReloadPrompted = true;
-    showToast('새 버전이 준비되었습니다.', '새로고침', () => location.reload());
+    if (swReloading) return;
+    if (swSkipRequested) {
+      swReloading = true;
+      location.reload();
+      return;
+    }
+    if (hadController) {
+      showToast('새 버전이 적용되었습니다.', '새로고침', () => {
+        swReloading = true;
+        location.reload();
+      }, 10000);
+    }
   });
+
   navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).then((reg) => {
+    const watchInstalling = (worker) => {
+      if (!worker) return;
+      worker.addEventListener('statechange', () => {
+        if (worker.state === 'installed' && navigator.serviceWorker.controller) {
+          promptWaitingSw(reg.waiting || worker);
+        }
+      });
+    };
+
+    if (reg.waiting && navigator.serviceWorker.controller) {
+      promptWaitingSw(reg.waiting);
+    }
+    if (reg.installing) {
+      watchInstalling(reg.installing);
+    }
+    reg.addEventListener('updatefound', () => watchInstalling(reg.installing));
+
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') {
-        reg.update().catch((err) => console.debug('[sw] update check failed:', err));
+        if (reg.waiting && navigator.serviceWorker.controller) {
+          promptWaitingSw(reg.waiting, { force: true });
+        } else {
+          reg.update().catch((err) => console.debug('[sw] update check failed:', err));
+        }
       }
     });
   }).catch((err) => console.warn('[sw] registration failed:', err));
