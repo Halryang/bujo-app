@@ -2627,7 +2627,7 @@ document.getElementById('qTargetSelect').addEventListener('change', () => {
   syncQuickDailyDateUI();
   populateComposeSections(getEffectiveQuickTargetPath(), Boolean(extractYoutubeId(document.getElementById('qContentInput').value)));
 });
-document.getElementById('qDateChips').addEventListener('click', e => {
+document.getElementById('qDateChips')?.addEventListener('click', e => {
   const btn = e.target.closest('[data-q-day-offset], [data-q-month-offset]');
   if (!btn) return;
   const today = storage.lastTreeInfo.today || todayStr();
@@ -2638,13 +2638,13 @@ document.getElementById('qDateChips').addEventListener('click', e => {
   syncQuickDailyDateUI();
   populateComposeSections(getEffectiveQuickTargetPath(), Boolean(extractYoutubeId(document.getElementById('qContentInput').value)));
 });
-document.getElementById('qDateInput').addEventListener('change', () => {
+document.getElementById('qDateInput')?.addEventListener('change', () => {
   syncQuickDailyDateUI();
   populateComposeSections(getEffectiveQuickTargetPath(), Boolean(extractYoutubeId(document.getElementById('qContentInput').value)));
 });
 
-document.getElementById('qContentInput').addEventListener('input', updateQuickDateSuggestion);
-document.getElementById('qDateSuggest').addEventListener('click', e => {
+document.getElementById('qContentInput')?.addEventListener('input', updateQuickDateSuggestion);
+document.getElementById('qDateSuggest')?.addEventListener('click', e => {
   const btn = e.target.closest('[data-apply-suggest-date]');
   if (!btn) return;
   document.getElementById('qTargetSelect').value = '__daily__';
@@ -2668,7 +2668,7 @@ document.getElementById('qCtxChips').addEventListener('click', e => {
   qCtx = btn.dataset.qCtx;
   document.querySelectorAll('#qCtxChips [data-q-ctx]').forEach(b => b.classList.toggle('active', b === btn));
 });
-document.getElementById('qRepeatChips').addEventListener('click', e => {
+document.getElementById('qRepeatChips')?.addEventListener('click', e => {
   const btn = e.target.closest('[data-q-repeat]');
   if (!btn) return;
   qRepeat = btn.dataset.qRepeat;
