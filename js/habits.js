@@ -14,7 +14,6 @@ export const DEFAULT_HABITS = [
 ];
 
 const DOW_LABELS = ['일', '월', '화', '수', '목', '금', '토'];
-const WEEK_DOW_MON_FIRST = ['월', '화', '수', '목', '금', '토', '일'];
 const HABIT_HEADING_RE = /^이달의\s*습관$/;
 const HABIT_LINE_RE = /^(\s*)-\s*\[habit\]\s+(.*)$/i;
 const OLD_HABIT_PLACEHOLDER_RE = /^\s*-\s*`?–`?\s*QT\s*·\s*운동\s*·\s*독서\s*·\s*PM\s*회고\s*$/;
@@ -50,16 +49,16 @@ export function buildMonthWeeks(ym) {
   let cur = [null, null, null, null, null, null, null];
 
   for (let d = 1; d <= total; d++) {
-    const monIdx = (getDow(ym, d) + 6) % 7; // Mon=0 .. Sun=6
-    if (d > 1 && monIdx === 0) {
+    const sunIdx = getDow(ym, d); // Sun=0 .. Sat=6
+    if (d > 1 && sunIdx === 0) {
       weeks.push(cur);
       cur = [null, null, null, null, null, null, null];
     }
-    cur[monIdx] = d;
+    cur[sunIdx] = d;
   }
   if (cur.some((x) => x !== null)) weeks.push(cur);
 
-  // Label: if first week is partial (starts after Monday), call it "첫 주"; otherwise numbered 1주차..
+  // Label: if first week is partial (starts after Sunday), call it "첫 주"; otherwise numbered 1주차..
   let fullWeekNum = 0;
   return weeks.map((days, idx) => {
     const valid = days.filter((x) => x !== null);
@@ -763,8 +762,8 @@ export function renderMonthlyHabitsMobileHtml({
     const ruleLbl = formatRuleLabel(h.rule, h.weeklyTarget);
 
     const dayBtns = wk.days.map((d, di) => {
-      const dowLbl = WEEK_DOW_MON_FIRST[di];
-      const isSun = di === 6;
+      const dowLbl = DOW_LABELS[di];
+      const isSun = di === 0;
       if (!d) {
         return `<div class="m-day-col"><span class="m-dow${isSun ? ' sun' : ''}">${dowLbl}</span><span class="m-day-btn empty-slot">·</span></div>`;
       }
