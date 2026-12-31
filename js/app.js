@@ -169,6 +169,7 @@ let pendingImageHandler = null;
 let composeTab = 'quick';
 let qSym = 'todo';
 let qCtx = 'auto';
+let qRepeat = '';
 let qAttachments = []; // [{ base64, dataUrl, ext, filename, size }]
 let nAttachments = [];
 
@@ -1264,10 +1265,16 @@ function renderContextsCanvas() {
       await withFileLock(p, async () => {
         const raw = storage.filesMap.get(p);
         if (typeof raw !== 'string') return;
-        const next = setBulletStatusAndMove(raw.split(/\r?\n/), idx);
+        const lines = raw.split(/\r?\n/);
+        const origLine = lines[idx] || '';
+        const next = setBulletStatusAndMove(lines, idx);
         if (next) {
           const r = await persistFile(p, next.join('\n'), { commitMsg: 'bujo: toggle task' });
-          if (r.ok) { showToast('완료 처리되었습니다.'); renderContextsCanvas(); }
+          if (r.ok) {
+            showToast('완료 처리되었습니다.');
+            renderContextsCanvas();
+            await maybeScheduleRecurringTask(p, origLine, next);
+          }
         }
       });
     });
@@ -1858,14 +1865,50 @@ function bindCanvasInteractions(canvas, docTitleText) {
   bindContextDragHandles(canvas);
   bindContextDropZones(canvas);
 
+async function maybeScheduleRecurringTask(sourcePath, originalLine, updatedLines) {
+  if (!/^\s*-\s*\[\s\]\s+/.test(originalLine)) return;
+  const repeatMatch = originalLine.match(/#(매일|매주|격주|매달|매년)(?=\s|$)/);
+  if (!repeatMatch) return;
+  const completedLine = originalLine.replace(/^(\s*-\s*)\[\s\]/, '$1[x]');
+  if (!updatedLines.some(l => l === completedLine)) return;
+
+  const today = storage.lastTreeInfo.today || todayStr();
+  const baseMatch = sourcePath.match(/^bujo\/daily\/(\d{4}-\d{2}-\d{2})\.md$/);
+  const baseDate = baseMatch ? baseMatch[1] : today;
+  const freq = repeatMatch[1];
+  const nextDate = freq === '매일' ? addDaysStr(baseDate, 1)
+    : freq === '매주' ? addDaysStr(baseDate, 7)
+    : freq === '격주' ? addDaysStr(baseDate, 14)
+    : freq === '매달' ? addMonthsStr(baseDate, 1)
+    : addMonthsStr(baseDate, 12);
+
+  const nextPath = `bujo/daily/${nextDate}.md`;
+  const existing = storage.filesMap.get(nextPath) || '';
+  const cleanLine = originalLine.trim();
+  if (existing.split(/\r?\n/).some(l => l.trim() === cleanLine)) return;
+
+  const res = await appendEntryToFile(nextPath, [cleanLine], {
+    secRegex: /^할\s*일$|^항목$/,
+    fallbackHeading: '## 할 일',
+    createTemplateFn: () => newDailyTemplate(nextDate)
+  });
+  if (res?.ok) showToast(`🔁 다음 반복(${nextDate})에 자동 추가됨`);
+}
+
   // Toggle status
   canvas.querySelectorAll('[data-toggle-line]').forEach(el => {
     el.addEventListener('click', async e => {
       e.stopPropagation();
       if (Date.now() - lastDragEndedAt < 250) return;
       const idx = Number(el.dataset.toggleLine);
-      const next = setBulletStatusAndMove(currentContent.split(/\r?\n/), idx);
-      if (next) { await saveNow(next.join('\n'), 'bujo: toggle status'); renderCanvas(); }
+      const lines = currentContent.split(/\r?\n/);
+      const origLine = lines[idx] || '';
+      const next = setBulletStatusAndMove(lines, idx);
+      if (next) {
+        const r = await saveNow(next.join('\n'), 'bujo: toggle status');
+        renderCanvas();
+        if (r?.ok) await maybeScheduleRecurringTask(currentPath, origLine, next);
+      }
     });
   });
 
@@ -2377,11 +2420,108 @@ function syncComposeCtxVisibility() {
   if (row) row.style.display = (qSym === 'todo' || qSym === 'priority') ? 'flex' : 'none';
 }
 
+function addDaysStr(dateStr, days) {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const dt = new Date(y, m - 1, d + days);
+  return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+}
+
+function addMonthsStr(dateStr, months) {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const targetMonth = new Date(y, m - 1 + months, 1);
+  const lastDay = new Date(targetMonth.getFullYear(), targetMonth.getMonth() + 1, 0).getDate();
+  const clampedDay = Math.min(d, lastDay);
+  return `${targetMonth.getFullYear()}-${String(targetMonth.getMonth() + 1).padStart(2, '0')}-${String(clampedDay).padStart(2, '0')}`;
+}
+
+function detectNaturalDate(text, baseToday) {
+  const s = (text || '').trim();
+  if (!s) return null;
+  if (/(?:^|\s)내일(?:\s|$|[,.!?])/.test(s)) return { date: addDaysStr(baseToday, 1), label: '내일' };
+  if (/(?:^|\s)모레(?:\s|$|[,.!?])/.test(s)) return { date: addDaysStr(baseToday, 2), label: '모레' };
+  if (/(?:^|\s)글피(?:\s|$|[,.!?])/.test(s)) return { date: addDaysStr(baseToday, 3), label: '글피' };
+  const daysLater = s.match(/(\d{1,2})\s*일\s*(?:후|뒤)/);
+  if (daysLater) return { date: addDaysStr(baseToday, Number(daysLater[1])), label: `${daysLater[1]}일 후` };
+
+  const wkMap = { '일': 0, '월': 1, '화': 2, '수': 3, '목': 4, '금': 5, '토': 6 };
+  const wkMatch = s.match(/(이번\s*주|다음\s*주)\s*([월화수목금토일])(?:요일)?/);
+  if (wkMatch) {
+    const [y, m, d] = baseToday.split('-').map(Number);
+    const curDow = new Date(y, m - 1, d).getDay();
+    const targetDow = wkMap[wkMatch[2]];
+    let diff = targetDow - curDow;
+    if (wkMatch[1].startsWith('다음')) diff += 7;
+    else if (diff < 0) diff += 7;
+    return { date: addDaysStr(baseToday, diff), label: wkMatch[0] };
+  }
+
+  const mdMatch = s.match(/(\d{1,2})\s*월\s*(\d{1,2})\s*일/);
+  if (mdMatch) {
+    const mo = Number(mdMatch[1]);
+    const dy = Number(mdMatch[2]);
+    if (mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31) {
+      let yr = Number(baseToday.slice(0, 4));
+      let cand = `${yr}-${String(mo).padStart(2, '0')}-${String(dy).padStart(2, '0')}`;
+      if (cand < baseToday) cand = `${yr + 1}-${String(mo).padStart(2, '0')}-${String(dy).padStart(2, '0')}`;
+      return { date: cand, label: `${mo}월 ${dy}일` };
+    }
+  }
+  return null;
+}
+
+function updateQuickDateSuggestion() {
+  const box = document.getElementById('qDateSuggest');
+  if (!box) return;
+  const today = storage.lastTreeInfo.today || todayStr();
+  const hit = detectNaturalDate(document.getElementById('qContentInput').value, today);
+  const currentTarget = getEffectiveQuickTargetPath();
+  if (!hit || currentTarget === `bujo/daily/${hit.date}.md`) {
+    box.style.display = 'none';
+    box.innerHTML = '';
+    return;
+  }
+  box.style.display = '';
+  box.innerHTML = `<button type="button" class="ctx-pill active" data-apply-suggest-date="${hit.date}">📅 "${escapeHtml(hit.label)}" 감지 → ${hit.date} ${formatWeekdayKo(hit.date)}로 저장</button>`;
+}
+
+function formatWeekdayKo(dateStr) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return '';
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const names = ['일', '월', '화', '수', '목', '금', '토'];
+  return `(${names[new Date(y, m - 1, d).getDay()]})`;
+}
+
+function getEffectiveQuickTargetPath() {
+  const selVal = document.getElementById('qTargetSelect').value;
+  if (selVal === '__daily__') {
+    const today = storage.lastTreeInfo.today || todayStr();
+    const dateVal = document.getElementById('qDateInput').value || today;
+    return `bujo/daily/${dateVal}.md`;
+  }
+  return selVal;
+}
+
+function syncQuickDailyDateUI() {
+  const isDaily = document.getElementById('qTargetSelect').value === '__daily__';
+  document.getElementById('qDailyDateField').style.display = isDaily ? '' : 'none';
+  if (!isDaily) return;
+  const today = storage.lastTreeInfo.today || todayStr();
+  const dateInput = document.getElementById('qDateInput');
+  const val = dateInput.value || today;
+  document.getElementById('qDateWeekday').textContent = formatWeekdayKo(val);
+  document.querySelectorAll('#qDateChips [data-q-day-offset], #qDateChips [data-q-month-offset]').forEach(btn => {
+    const expected = btn.dataset.qDayOffset !== undefined
+      ? addDaysStr(today, Number(btn.dataset.qDayOffset))
+      : addMonthsStr(today, Number(btn.dataset.qMonthOffset));
+    btn.classList.toggle('active', val === expected);
+  });
+}
+
 function populateComposeTargets(preferredPath = '') {
   const sel = document.getElementById('qTargetSelect');
   const today = storage.lastTreeInfo.today || todayStr();
   const opts = [
-    `<option value="bujo/daily/${today}.md">오늘 데일리 (${today})</option>`
+    `<option value="__daily__">데일리 로그 (날짜 지정)</option>`
   ];
   if (vault) {
     for (const ib of vault.inbox) {
@@ -2395,10 +2535,18 @@ function populateComposeTargets(preferredPath = '') {
     }
   }
   sel.innerHTML = opts.join('');
-  if (preferredPath && Array.from(sel.options).some(o => o.value === preferredPath)) {
-    sel.value = preferredPath;
+  const dailyMatch = preferredPath.match(/^bujo\/daily\/(\d{4}-\d{2}-\d{2})\.md$/);
+  if (dailyMatch) {
+    sel.value = '__daily__';
+    document.getElementById('qDateInput').value = dailyMatch[1];
+  } else {
+    document.getElementById('qDateInput').value = today;
+    if (preferredPath && Array.from(sel.options).some(o => o.value === preferredPath)) {
+      sel.value = preferredPath;
+    }
   }
-  populateComposeSections(sel.value, Boolean(extractYoutubeId(document.getElementById('qContentInput').value)));
+  syncQuickDailyDateUI();
+  populateComposeSections(getEffectiveQuickTargetPath(), Boolean(extractYoutubeId(document.getElementById('qContentInput').value)));
 }
 
 function setComposeTab(tab) {
@@ -2434,11 +2582,14 @@ async function addComposeAttachment(file, tab) {
 function openComposeModal({ tab = 'quick', noteType = 'inbox', prefillText = '', preferredTarget = '' } = {}) {
   qAttachments = [];
   nAttachments = [];
+  qRepeat = '';
+  document.querySelectorAll('#qRepeatChips [data-q-repeat]').forEach(b => b.classList.toggle('active', b.dataset.qRepeat === ''));
   renderComposeAttachments('quick');
   renderComposeAttachments('note');
   document.getElementById('qAttachStatus').textContent = '';
   document.getElementById('nAttachStatus').textContent = '';
   document.getElementById('qContentInput').value = prefillText;
+  updateQuickDateSuggestion();
   document.getElementById('nTitleInput').value = '';
   document.getElementById('nBodyInput').value = '';
   document.getElementById('nTypeSelect').value = noteType;
@@ -2472,8 +2623,35 @@ document.getElementById('btnComposeCancel').addEventListener('click', closeCompo
 document.getElementById('composeModal').addEventListener('click', e => { if (e.target.id === 'composeModal') closeComposeModal(); });
 document.querySelectorAll('[data-compose-tab]').forEach(b => b.addEventListener('click', () => setComposeTab(b.dataset.composeTab)));
 document.getElementById('nTypeSelect').addEventListener('change', updateNoteTypeFields);
-document.getElementById('qTargetSelect').addEventListener('change', e => {
-  populateComposeSections(e.target.value, Boolean(extractYoutubeId(document.getElementById('qContentInput').value)));
+document.getElementById('qTargetSelect').addEventListener('change', () => {
+  syncQuickDailyDateUI();
+  populateComposeSections(getEffectiveQuickTargetPath(), Boolean(extractYoutubeId(document.getElementById('qContentInput').value)));
+});
+document.getElementById('qDateChips').addEventListener('click', e => {
+  const btn = e.target.closest('[data-q-day-offset], [data-q-month-offset]');
+  if (!btn) return;
+  const today = storage.lastTreeInfo.today || todayStr();
+  const nextDate = btn.dataset.qDayOffset !== undefined
+    ? addDaysStr(today, Number(btn.dataset.qDayOffset))
+    : addMonthsStr(today, Number(btn.dataset.qMonthOffset));
+  document.getElementById('qDateInput').value = nextDate;
+  syncQuickDailyDateUI();
+  populateComposeSections(getEffectiveQuickTargetPath(), Boolean(extractYoutubeId(document.getElementById('qContentInput').value)));
+});
+document.getElementById('qDateInput').addEventListener('change', () => {
+  syncQuickDailyDateUI();
+  populateComposeSections(getEffectiveQuickTargetPath(), Boolean(extractYoutubeId(document.getElementById('qContentInput').value)));
+});
+
+document.getElementById('qContentInput').addEventListener('input', updateQuickDateSuggestion);
+document.getElementById('qDateSuggest').addEventListener('click', e => {
+  const btn = e.target.closest('[data-apply-suggest-date]');
+  if (!btn) return;
+  document.getElementById('qTargetSelect').value = '__daily__';
+  document.getElementById('qDateInput').value = btn.dataset.applySuggestDate;
+  syncQuickDailyDateUI();
+  populateComposeSections(getEffectiveQuickTargetPath(), Boolean(extractYoutubeId(document.getElementById('qContentInput').value)));
+  updateQuickDateSuggestion();
 });
 
 document.getElementById('qMetaChips').addEventListener('click', e => {
@@ -2482,13 +2660,19 @@ document.getElementById('qMetaChips').addEventListener('click', e => {
   qSym = btn.dataset.qSym;
   document.querySelectorAll('#qMetaChips [data-q-sym]').forEach(b => b.classList.toggle('active', b === btn));
   syncComposeCtxVisibility();
-  populateComposeSections(document.getElementById('qTargetSelect').value, Boolean(extractYoutubeId(document.getElementById('qContentInput').value)));
+  populateComposeSections(getEffectiveQuickTargetPath(), Boolean(extractYoutubeId(document.getElementById('qContentInput').value)));
 });
 document.getElementById('qCtxChips').addEventListener('click', e => {
   const btn = e.target.closest('[data-q-ctx]');
   if (!btn) return;
   qCtx = btn.dataset.qCtx;
   document.querySelectorAll('#qCtxChips [data-q-ctx]').forEach(b => b.classList.toggle('active', b === btn));
+});
+document.getElementById('qRepeatChips').addEventListener('click', e => {
+  const btn = e.target.closest('[data-q-repeat]');
+  if (!btn) return;
+  qRepeat = btn.dataset.qRepeat;
+  document.querySelectorAll('#qRepeatChips [data-q-repeat]').forEach(b => b.classList.toggle('active', b === btn));
 });
 
 document.getElementById('btnQAttachImg').addEventListener('click', () => triggerFilePicker(files => addComposeAttachment(files[0], 'quick')));
@@ -2568,7 +2752,8 @@ document.getElementById('btnComposeSubmit').addEventListener('click', async () =
     const ymNow = today.slice(0, 7);
 
     if (composeTab === 'quick') {
-      const targetPath = document.getElementById('qTargetSelect').value || `bujo/daily/${today}.md`;
+      const targetPath = getEffectiveQuickTargetPath();
+      const dailyMatch = targetPath.match(/^bujo\/daily\/(\d{4}-\d{2}-\d{2})\.md$/);
       let text = document.getElementById('qContentInput').value.trim();
       if (!text && !qAttachments.length) { showToast('내용이나 이미지를 입력해 주세요.'); return; }
 
@@ -2584,6 +2769,9 @@ document.getElementById('btnComposeSubmit').addEventListener('click', async () =
         if ((qSym === 'todo' || qSym === 'priority') && !extractContextTag(line)) {
           const resolvedCtx = qCtx === 'auto' ? guessContextTag(line) : (qCtx === 'none' ? '' : qCtx);
           if (resolvedCtx) line = `${line} @${resolvedCtx}`;
+        }
+        if ((qSym === 'todo' || qSym === 'priority') && qRepeat && !/#(매일|매주|격주|매달|매년)\b/.test(line)) {
+          line = `${line} #${qRepeat}`;
         }
         mdLines.push(prefix + line);
       }
@@ -2605,7 +2793,7 @@ document.getElementById('btnComposeSubmit').addEventListener('click', async () =
       const fallbackH = chosenSec ? `## ${chosenSec}` : (qSym === 'note' ? '## 메모 · 회고' : (qSym === 'event' ? '## 일정 · 핵심' : '## 할 일'));
       const res = await appendEntryToFile(targetPath, mdLines, {
         secRegex, fallbackHeading: fallbackH,
-        createTemplateFn: targetPath.startsWith('bujo/daily/') ? () => newDailyTemplate(today) : null
+        createTemplateFn: dailyMatch ? () => newDailyTemplate(dailyMatch[1]) : null
       });
       if (res.ok) {
         closeComposeModal();

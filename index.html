@@ -199,6 +199,18 @@
         <label>저장 위치</label>
         <select id="qTargetSelect"></select>
       </div>
+      <div class="field" id="qDailyDateField">
+        <label>날짜 <span id="qDateWeekday" style="color:var(--bw-accent);font-weight:600;margin-left:4px"></span></label>
+        <div class="chip-row" id="qDateChips" style="margin-bottom:6px">
+          <button type="button" class="ctx-pill active" data-q-day-offset="0">오늘</button>
+          <button type="button" class="ctx-pill" data-q-day-offset="1">내일 (+1일)</button>
+          <button type="button" class="ctx-pill" data-q-day-offset="2">+2일</button>
+          <button type="button" class="ctx-pill" data-q-day-offset="3">+3일</button>
+          <button type="button" class="ctx-pill" data-q-day-offset="7">+1주</button>
+          <button type="button" class="ctx-pill" data-q-month-offset="1">+1달</button>
+        </div>
+        <input id="qDateInput" type="date" />
+      </div>
       <div class="field" id="qSectionField">
         <label>추가할 섹션</label>
         <select id="qSectionSelect"></select>
@@ -219,10 +231,17 @@
           <button type="button" class="ctx-pill ctx-tone ctx-any" data-q-ctx="어디서나">@어디서나</button>
           <button type="button" class="ctx-pill" data-q-ctx="none">없음</button>
         </div>
+        <div class="chip-row" id="qRepeatChips" style="margin-top:6px">
+          <button type="button" class="ctx-pill active" data-q-repeat="">반복 없음</button>
+          <button type="button" class="ctx-pill" data-q-repeat="매일">🔁 매일</button>
+          <button type="button" class="ctx-pill" data-q-repeat="매주">🔁 매주</button>
+          <button type="button" class="ctx-pill" data-q-repeat="매달">🔁 매달</button>
+        </div>
       </div>
       <div class="field">
         <label>내용 (URL 붙여넣기 · 스크린샷 Ctrl+V 가능)</label>
         <textarea id="qContentInput" rows="3" placeholder="할 일, 메모, 유튜브/웹페이지 URL을 입력하세요..."></textarea>
+        <div id="qDateSuggest" style="display:none;margin-top:6px"></div>
         <div class="media-bar">
           <button type="button" class="triage-btn" id="btnQAttachImg">🖼️ 사진/이미지 첨부</button>
           <button type="button" class="triage-btn" id="btnQSmartLink">🔗 URL 제목 자동 변환</button>
