@@ -3,23 +3,23 @@ import {
   addCollectionLinkToIndex, addDaysStr, addMonthsStr, baseName, buildVaultSummary,
   detectNaturalDate, escapeAttr, escapeHtml, extractBulletBlock, extractContextTag,
   formatBulletLine, getOrderedContextKeys,
-  guessContextTag, insertBlockIntoSection, newCollectionTemplate,
+  insertBlockIntoSection, newCollectionTemplate,
   newDailyTemplate, newInboxTemplate, newMonthlyTemplate, newQtTemplate,
   nextMondayStr, parseBulletLine, parseFrontmatter, parseRepeatTag, relativeAssetHref,
   resolveRelativePath, searchVault, setBulletStatusAndMove,
   setLineContextTag, slugifyFilename, sortPriorityFirst, stripContextTag,
   todayStr, togglePriorityLine
-} from './bujo-core.js?v=20261231105954';
+} from './bujo-core.js?v=20261231122158';
 
-import { BuJoStorage, IS_GITHUB_MODE } from './storage.js?v=20261231105954';
+import { BuJoStorage, IS_GITHUB_MODE } from './storage.js?v=20261231122158';
 import {
   buildContextChipHtml, buildPreviewListHtml, formatAtLabelHtml,
   renderCalloutHtml, renderFrontmatterHtml, renderInline
-} from './markdown.js?v=20261231105954';
+} from './markdown.js?v=20261231122158';
 import {
   compressImage, extractYoutubeId, generateAssetFilename,
   isDirectImageUrl, isSingleHttpUrl, resolveSmartLink
-} from './media.js?v=20261231105954';
+} from './media.js?v=20261231122158';
 import {
   DEFAULT_HABITS, buildMonthWeeks, cloneHabitDefs,
   detectPmReflectionCompleted, detectQtCompleted,
@@ -27,7 +27,7 @@ import {
   getWeekIndexForDay, isRestDay, parseHabitsFromMonthly,
   renderDailyHabitStripHtml, renderMonthlyHabitsDesktopHtml,
   renderMonthlyHabitsMobileHtml, upsertHabitsInMonthly
-} from './habits.js?v=20261231105954';
+} from './habits.js?v=20261231122158';
 
 // ============================================================
 // State
@@ -168,8 +168,9 @@ let pendingImageHandler = null;
 // Compose sheet state
 let composeTab = 'quick';
 let qSym = 'todo';
-let qCtx = 'auto';
+let qCtx = 'none';
 let qRepeat = '';
+let activeComposeTray = '';
 let qAttachments = []; // [{ base64, dataUrl, ext, filename, size }]
 let nAttachments = [];
 
@@ -250,6 +251,11 @@ function closeMobileDrawer() {
 
 function setSavePill(txt) {
   document.getElementById('savePill').textContent = txt;
+  const dot = document.getElementById('saveDot');
+  if (!dot) return;
+  dot.classList.remove('busy', 'err');
+  if (/편집|저장 중/.test(txt)) dot.classList.add('busy');
+  else if (/실패|충돌/.test(txt)) dot.classList.add('err');
 }
 
 let toastTimer = null;
@@ -628,7 +634,7 @@ async function openFile(path, { forceRemote = false } = {}) {
   focusedBlk = 0;
 
   const parts = currentPath.split('/');
-  document.getElementById('docName').textContent = parts.pop();
+  document.getElementById('docName').textContent = (parts.pop() || '').replace(/\.md$/i, '');
   document.getElementById('docPath').textContent = parts.join('/') + '/';
   setSavePill(currentReadonly ? '읽기 전용' : '');
   renderNav();
@@ -972,33 +978,6 @@ function bindContextPopovers(container, onSelectContext) {
 // ============================================================
 // Core BuJo Operations (Single Source of Truth!)
 // ============================================================
-async function autoTagScope(scopePath = '') {
-  if (!vault) return 0;
-  const byFile = new Map();
-  for (const t of vault.contextTasks) {
-    if (t.context || !t.suggested) continue;
-    if (scopePath && t.path !== scopePath) continue;
-    if (!byFile.has(t.path)) byFile.set(t.path, []);
-    byFile.get(t.path).push(t);
-  }
-  let count = 0;
-  for (const [rel, items] of byFile.entries()) {
-    await withFileLock(rel, async () => {
-      const raw = storage.filesMap.get(rel);
-      if (typeof raw !== 'string') return;
-      const arr = raw.split(/\r?\n/);
-      for (const it of items) {
-        if (it.lineIndex >= 0 && it.lineIndex < arr.length) {
-          arr[it.lineIndex] = setLineContextTag(arr[it.lineIndex], it.suggested);
-          count++;
-        }
-      }
-      await persistFile(rel, arr.join('\n'), { commitMsg: 'bujo: auto-tag contexts' });
-    });
-  }
-  return count;
-}
-
 async function appendEntryToFile(targetPath, entryLines, { secRegex = /^할\s*일$/, fallbackHeading = '## 할 일', createTemplateFn = null } = {}) {
   return withFileLock(targetPath, async () => {
     let content = storage.filesMap.get(targetPath);
@@ -1158,11 +1137,6 @@ function renderContextsCanvas() {
     ? `<button type="button" class="ctx-pill prio-pill${ctxPriorityOnly ? ' active' : ''}" id="btnCtxPriorityOnly">★ 중요 <span style="opacity:0.75">${scopedPrioCount}</span></button>`
     : '';
 
-  const unassignedCnt = counts['미분류'] || 0;
-  const autoTagBtn = unassignedCnt > 0
-    ? `<button type="button" class="ctx-pill auto-btn" id="btnAutoTagAll">✦ 미분류 ${unassignedCnt}건 자동 분류</button>`
-    : '';
-
   const buckets = activeContextFilter === 'all' ? getOrderedContextKeys(defCtx, true) : [activeContextFilter];
   let cardsHtml = '';
 
@@ -1184,7 +1158,7 @@ function renderContextsCanvas() {
       const glyph = t.priority ? '*' : '•';
       const glyphCls = t.priority ? 'priority' : '';
       const srcLabel = t.sourceGroup === 'daily' ? t.sourceName : t.sourceTitle;
-      const chipHtml = buildContextChipHtml(t.context, t.lineIndex, t.suggested, t.path);
+      const chipHtml = buildContextChipHtml(t.context, t.lineIndex, '', t.path);
       const prioBtnHtml = `<button type="button" class="prio-toggle-btn${t.priority ? ' active' : ''}" data-ctx-prio-path="${escapeAttr(t.path)}" data-ctx-prio-line="${t.lineIndex}" aria-pressed="${t.priority ? 'true' : 'false'}" title="${t.priority ? '중요 표시 해제' : '중요 할 일(*)로 지정'}">${t.priority ? '★' : '☆'}</button>`;
       return (
         `<div class="ctx-row${t.priority ? ' is-priority' : ''}">` +
@@ -1193,7 +1167,6 @@ function renderContextsCanvas() {
             `<div class="ctx-row-text">${renderInline(t.cleanText, { currentPath: t.path, isGithubMode: IS_GITHUB_MODE })}</div>` +
             `<div class="ctx-row-meta">` +
               `<button type="button" class="ctx-src-link" data-jump-file="${escapeAttr(t.path)}">${escapeHtml(srcLabel)}</button>` +
-              (!t.context && t.suggested ? `<span>추천: @${escapeHtml(t.suggested)}</span>` : '') +
             `</div>` +
           `</div>` +
           prioBtnHtml + chipHtml +
@@ -1223,7 +1196,7 @@ function renderContextsCanvas() {
     `<div class="blk focused">` +
       `<h1 class="h1"><span class="hash">#</span>영역별 할 일</h1>` +
       `<p class="p doc-subtitle">${subtitle}</p>` +
-      `<div class="ctx-bar">${filterBar}${prioPillBtn}${autoTagBtn}</div>` +
+      `<div class="ctx-bar">${filterBar}${prioPillBtn}</div>` +
     `</div>` + cardsHtml;
 
   canvas.querySelectorAll('[data-ctx-filter]').forEach(btn => {
@@ -1235,11 +1208,6 @@ function renderContextsCanvas() {
   });
   document.getElementById('btnResetCtxPrio')?.addEventListener('click', () => {
     ctxPriorityOnly = false;
-    renderContextsCanvas();
-  });
-  document.getElementById('btnAutoTagAll')?.addEventListener('click', async () => {
-    const n = await autoTagScope('');
-    showToast(`${n}개 항목을 영역별로 자동 분류했습니다.`);
     renderContextsCanvas();
   });
   canvas.querySelectorAll('[data-jump-file]').forEach(btn => {
@@ -1396,7 +1364,7 @@ function renderCanvas() {
       `</div>`;
   }
 
-  let i = 0, lastH2Idx = -1, prevWasH1 = false;
+  let i = 0, lastH2Idx = -1, lastH2SecId = 0, h2Seq = 0, prevWasH1 = false;
 
   const fm = parseFrontmatter(lines);
   if (fm) {
@@ -1404,41 +1372,45 @@ function renderCanvas() {
     i = fm.endIdx + 1;
   }
 
-  const addQuickAddAt = (insertLineIdx) => {
+  const addQuickAddAt = (insertLineIdx, secId) => {
     if (currentReadonly) return '';
     return wrapBlk(
-      `<div class="add-row" data-insert="${insertLineIdx}">` +
+      `<div class="add-row collapsed" data-insert="${insertLineIdx}" data-add-sec="${secId}">` +
         `<button type="button" class="sym-pick" data-sym="todo" title="기호 변경 (• / * / ○ / –)">•</button>` +
-        `<button type="button" class="ctx-add-pick" data-add-ctx="auto" title="영역 지정 (클릭해 전환)">자동</button>` +
-        `<input class="add-input" placeholder="새 항목 또는 URL 붙여넣기 후 Enter..." />` +
+        `<button type="button" class="ctx-add-pick" data-add-ctx="none" title="영역 직접 선택">영역</button>` +
+        `<input class="add-input" placeholder="새 항목 또는 URL 입력 후 Enter..." />` +
         `<button type="button" class="add-tool-btn" data-row-link="1" title="스마트 링크/유튜브 추가">🔗</button>` +
         `<button type="button" class="add-tool-btn" data-row-img="1" title="이미지 첨부 (자동 WebP 압축)">🖼️</button>` +
+        `<button type="button" class="add-tool-btn" data-row-close="1" title="닫기">×</button>` +
       `</div>`
     );
   };
 
-  const renderBulletItemHtml = (lineIdx, b) => {
+  const renderBulletItemHtml = (lineIdx, b, { groupedInContext = false } = {}) => {
     const pad = Math.min(b.indent.length * 10, 40);
     const stateCls = b.kind === 'done' ? 'done' : (b.kind === 'canceled' ? 'canceled' : '');
     const isTaskKind = b.kind === 'todo' || b.kind === 'priority' || b.kind === 'done' || b.kind === 'canceled' || b.kind === 'migrated' || b.kind === 'scheduled';
     const ctxTag = isTaskKind ? extractContextTag(b.text) : '';
     const displayRaw = (!currentReadonly && ctxTag) ? stripContextTag(b.text) : b.text;
+    const isEmptyBullet = !displayRaw.trim();
     const prioPrefix = (b.kind === 'done' && b.priority) ? `<span class="prio-star" title="중요 항목">*</span>` : '';
-    const emptyPlaceholder = displayRaw.trim()
+    const emptyPlaceholder = !isEmptyBullet
       ? prioPrefix + renderInline(displayRaw, inlineOpts)
-      : `<span style="color:var(--bw-syntax)">(더블클릭해 작성)</span>`;
-    const previews = displayRaw.trim() ? buildPreviewListHtml(displayRaw, false) : '';
-    const suggested = isTaskKind && !ctxTag && displayRaw.trim() ? guessContextTag(displayRaw, docTitleText) : '';
-    const ctxChipHtml = (!currentReadonly && isTaskKind && displayRaw.trim())
-      ? buildContextChipHtml(ctxTag, lineIdx, suggested, currentPath)
+      : `<span class="item-empty-ph">탭하여 작성...</span>`;
+    const previews = !isEmptyBullet ? buildPreviewListHtml(displayRaw, false) : '';
+    const ctxChipHtml = (!currentReadonly && isTaskKind && !isEmptyBullet)
+      ? buildContextChipHtml(ctxTag, lineIdx, '', currentPath)
       : '';
 
     const isPriority = b.kind === 'priority';
-    const prioToggleHtml = (!currentReadonly && (b.kind === 'todo' || b.kind === 'priority') && displayRaw.trim())
-      ? `<button type="button" class="prio-toggle-btn${isPriority ? ' active' : ''}" data-prio-line="${lineIdx}" aria-pressed="${isPriority ? 'true' : 'false'}" title="${isPriority ? '중요 표시 해제' : '중요 할 일(*)로 지정'}">${isPriority ? '★' : '☆'}</button>`
+    const prioToggleHtml = (!currentReadonly && (b.kind === 'todo' || b.kind === 'priority') && !isEmptyBullet)
+      ? `<button type="button" class="prio-toggle-btn${isPriority ? ' active' : ''}" data-prio-line="${lineIdx}" aria-pressed="${isPriority ? 'true' : 'false'}" title="${isPriority ? '중요 표시 해제' : '중요 할 일(*)로 지정'}">${isPriority ? '★ 중요' : '☆ 중요'}</button>`
       : '';
-    const microHtml = (!currentReadonly && (b.kind === 'todo' || b.kind === 'priority') && displayRaw.trim())
+    const microHtml = (!currentReadonly && (b.kind === 'todo' || b.kind === 'priority') && !isEmptyBullet)
       ? `<span class="item-micro"><button type="button" class="micro-btn" data-cancel-line="${lineIdx}" title="의식적 취소 (~)">~ 취소</button></span>`
+      : '';
+    const editBtnHtml = (!currentReadonly && !isEmptyBullet)
+      ? `<button type="button" class="micro-btn item-edit-btn" data-tap-edit-line="${lineIdx}" title="내용 수정">✎ 수정</button>`
       : '';
 
     let triageHtml = '';
@@ -1462,18 +1434,30 @@ function renderCanvas() {
         `</span>`;
     }
 
-    const canDragCtx = !currentReadonly && isTaskKind && Boolean(displayRaw.trim());
+    const canDragCtx = !currentReadonly && isTaskKind && !isEmptyBullet;
     const dragAttrs = canDragCtx
       ? ` draggable="true" data-drag-path="${escapeAttr(currentPath)}" data-drag-line="${lineIdx}" data-drag-ctx="${escapeAttr(ctxTag)}"`
       : '';
     const glyphCls = `${b.cls}${canDragCtx ? ' ctx-draggable' : ''}`;
     const glyphTitle = canDragCtx ? '클릭: 완료 전환 · 드래그: 영역 이동' : '클릭해 상태 전환';
 
+    const hasActions = Boolean(!currentReadonly && !isEmptyBullet && (prioToggleHtml || ctxChipHtml || microHtml || editBtnHtml || triageHtml));
+    const inlineCtxTagHtml = (!groupedInContext && ctxTag && !isEmptyBullet && !currentReadonly)
+      ? `<span class="item-inline-ctx ctx-tone ${CONTEXT_MAP[ctxTag]?.cls || ''}">@${escapeHtml(ctxTag)}</span>`
+      : '';
+    const moreBtnHtml = hasActions
+      ? `<button type="button" class="item-more-btn" data-toggle-item-actions="1" aria-label="항목 작업" title="중요 · 영역 · 취소 · 수정">···</button>`
+      : '';
+    const actionsRowHtml = hasActions
+      ? `<div class="item-actions">${prioToggleHtml}${ctxChipHtml}${microHtml}${editBtnHtml}${triageHtml}</div>`
+      : '';
+
     return wrapBlk(
-      `<div class="item${isPriority ? ' is-priority' : ''}" style="margin-left:${pad - 8}px" data-line="${lineIdx}">` +
+      `<div class="item${isPriority ? ' is-priority' : ''}${groupedInContext ? ' in-ctx-group' : ''}${isEmptyBullet ? ' is-empty' : ''}" style="margin-left:${pad - 8}px" data-line="${lineIdx}">` +
         `<span class="glyph ${glyphCls}"${dragAttrs} data-toggle-line="${lineIdx}" title="${glyphTitle}">${b.glyph}</span>` +
-        `<span class="item-text ${stateCls}" data-edit-line="${lineIdx}">${emptyPlaceholder}</span>` +
-        prioToggleHtml + ctxChipHtml + microHtml + triageHtml +
+        `<span class="item-text ${stateCls}" data-edit-line="${lineIdx}">${emptyPlaceholder}${inlineCtxTagHtml}</span>` +
+        moreBtnHtml +
+        actionsRowHtml +
       `</div>` + previews
     );
   };
@@ -1525,7 +1509,7 @@ function renderCanvas() {
 
     if (line.startsWith('## ')) {
       prevWasH1 = false;
-      if (lastH2Idx >= 0 && !skipQuickAddForPrevH2) html += addQuickAddAt(i);
+      if (lastH2Idx >= 0 && !skipQuickAddForPrevH2) html += addQuickAddAt(i, lastH2SecId);
       skipQuickAddForPrevH2 = false;
       if (dailyMatch && !dailyHabitInserted) {
         html += buildDailyHabitStripMarkup(dailyMatch[1], today);
@@ -1533,7 +1517,15 @@ function renderCanvas() {
       }
       lastH2Idx = i;
       const h2Title = line.slice(3).trim();
-      html += wrapBlk(`<h2 class="h2"><span class="hash">##</span>${renderInline(line.slice(3), inlineOpts)}</h2>`);
+      const isDoneSection = /^완료$/.test(h2Title);
+      const isHabitSection = Boolean(monthlyMatch && /^이달의\s*습관$/.test(h2Title));
+      if (isDoneSection) skipQuickAddForPrevH2 = true;
+      const curSecId = ++h2Seq;
+      lastH2SecId = curSecId;
+      const h2AddBtn = (!currentReadonly && !isDoneSection && !isHabitSection)
+        ? `<button type="button" class="h2-add-btn" data-open-add-sec="${curSecId}" title="이 섹션에 항목 추가">＋ 추가</button>`
+        : '';
+      html += wrapBlk(`<div class="h2-row"><h2 class="h2"><span class="hash">##</span>${renderInline(line.slice(3), inlineOpts)}</h2>${h2AddBtn}</div>`);
       i++;
 
       // Interactive Habit Tracker section for monthly logs ("## 이달의 습관")
@@ -1616,7 +1608,6 @@ function renderCanvas() {
 
         const nonEmpty = todoEntries.filter(e => e.b.text.trim());
         const hasAnyTag = nonEmpty.some(e => e.ctx);
-        const untaggedCnt = nonEmpty.filter(e => !e.ctx && (e.b.kind === 'todo' || e.b.kind === 'priority')).length;
 
         if (onlyBullets && nonEmpty.length > 0) {
           const presentCounts = {};
@@ -1624,17 +1615,15 @@ function renderCanvas() {
             const k = e.ctx || '미분류';
             presentCounts[k] = (presentCounts[k] || 0) + 1;
           });
-          const barPills = [
-            `<button type="button" class="ctx-pill${docGroupByContext ? ' active' : ''}" data-toggle-doc-group="1">${docGroupByContext ? '영역별 묶기 ✓' : '영역별 묶기'}</button>`,
-            `<button type="button" class="ctx-pill${docContextFilter === 'all' ? ' active' : ''}" data-doc-ctx-filter="all">전체 ${nonEmpty.length}</button>`
+          const filterTabs = [
+            `<button type="button" class="doc-ftab${docContextFilter === 'all' ? ' active' : ''}" data-doc-ctx-filter="all">전체 ${nonEmpty.length}</button>`
           ];
           for (const k of getOrderedContextKeys(defCtx, true)) {
             if (!presentCounts[k]) continue;
             const def = CONTEXT_MAP[k];
-            const dot = def ? `<span class="nav-ctx-dot" style="background:${def.dot};margin-right:0"></span>` : '';
             const toneCls = def ? ` ctx-tone ${def.cls}` : '';
             const lbl = def ? formatAtLabelHtml(def.key, def.cls) : '미분류';
-            barPills.push(`<button type="button" class="ctx-pill${toneCls}${docContextFilter === k ? ' active' : ''}" data-doc-ctx-filter="${k}" data-ctx-drop="${def ? k : ''}">${dot}${lbl} ${presentCounts[k]}</button>`);
+            filterTabs.push(`<button type="button" class="doc-ftab${toneCls}${docContextFilter === k ? ' active' : ''}" data-doc-ctx-filter="${k}" data-ctx-drop="${def ? k : ''}">${lbl} ${presentCounts[k]}</button>`);
           }
           const ctxFiltered = docContextFilter === 'all'
             ? todoEntries
@@ -1642,20 +1631,20 @@ function renderCanvas() {
           const totalPrioCnt = nonEmpty.filter(e => e.b.kind === 'priority').length;
           const scopedPrioCnt = ctxFiltered.filter(e => e.b.text.trim() && e.b.kind === 'priority').length;
           if (totalPrioCnt > 0 || docPriorityOnly) {
-            barPills.push(`<button type="button" class="ctx-pill prio-pill${docPriorityOnly ? ' active' : ''}" data-toggle-doc-prio="1">★ 중요 ${scopedPrioCnt}</button>`);
+            filterTabs.push(`<button type="button" class="doc-ftab prio-tab${docPriorityOnly ? ' active' : ''}" data-toggle-doc-prio="1">★ 중요 ${scopedPrioCnt}</button>`);
           }
-          if (!currentReadonly && untaggedCnt > 0) {
-            barPills.push(`<button type="button" class="ctx-pill auto-btn" data-doc-auto-tag="1">✦ 자동 분류 (${untaggedCnt})</button>`);
-          }
-          html += wrapBlk(`<div class="ctx-bar">${barPills.join('')}</div>`);
+          const groupToggleHtml = hasAnyTag
+            ? `<button type="button" class="doc-group-toggle${docGroupByContext ? ' active' : ''}" data-toggle-doc-group="1">${docGroupByContext ? '영역별 묶기 ✓' : '영역별 묶기'}</button>`
+            : '';
+          html += wrapBlk(`<div class="doc-filter-bar"><div class="doc-filter-tabs">${filterTabs.join('')}</div>${groupToggleHtml}</div>`);
 
           const filtered = docPriorityOnly
             ? ctxFiltered.filter(e => e.b.kind === 'priority')
             : ctxFiltered;
 
-          const renderEntryWithChildren = (entry) => {
-            let out = renderBulletItemHtml(entry.idx, entry.b);
-            for (const ch of entry.children) out += renderBulletItemHtml(ch.idx, ch.b);
+          const renderEntryWithChildren = (entry, grouped = false) => {
+            let out = renderBulletItemHtml(entry.idx, entry.b, { groupedInContext: grouped });
+            for (const ch of entry.children) out += renderBulletItemHtml(ch.idx, ch.b, { groupedInContext: grouped });
             return out;
           };
 
@@ -1673,18 +1662,18 @@ function renderCanvas() {
               const lbl = def ? formatAtLabelHtml(def.key, def.cls) : '미분류';
               const here = defCtx === k ? `<span class="nav-here">여기</span>` : '';
               let grpHtml = wrapBlk(`<div class="ctx-subhead${toneCls}"><span class="nav-ctx-dot" style="background:${dot};margin-right:0"></span><span>${lbl}</span>${here}${grpPrioCnt > 0 ? `<span class="prio-cnt-badge">★ ${grpPrioCnt}</span>` : ''}<span class="cnt">${grp.length}</span></div>`);
-              for (const item of grp) grpHtml += renderEntryWithChildren(item);
+              for (const item of grp) grpHtml += renderEntryWithChildren(item, Boolean(item.ctx));
               html += `<div class="ctx-group-zone${toneCls}" data-ctx-drop="${def ? k : ''}">${grpHtml}</div>`;
             }
             if (!renderedAny && docPriorityOnly) {
-              html += wrapBlk('<div class="ctx-empty">중요 표시된 할 일이 없습니다. 할 일 우측의 ☆ 버튼으로 지정할 수 있습니다.</div>');
+              html += wrapBlk('<div class="ctx-empty">중요 표시된 할 일이 없습니다. 할 일을 탭해 ☆ 중요로 지정할 수 있습니다.</div>');
             }
           } else {
             const sorted = sortPriorityFirst(filtered, e => e.b.kind === 'priority');
             if (!sorted.length && docPriorityOnly) {
-              html += wrapBlk('<div class="ctx-empty">중요 표시된 할 일이 없습니다. 할 일 우측의 ☆ 버튼으로 지정할 수 있습니다.</div>');
+              html += wrapBlk('<div class="ctx-empty">중요 표시된 할 일이 없습니다. 할 일을 탭해 ☆ 중요로 지정할 수 있습니다.</div>');
             } else {
-              for (const item of sorted) html += renderEntryWithChildren(item);
+              for (const item of sorted) html += renderEntryWithChildren(item, false);
             }
           }
           i = secEnd;
@@ -1733,7 +1722,7 @@ function renderCanvas() {
   if (dailyMatch && !dailyHabitInserted) {
     html += buildDailyHabitStripMarkup(dailyMatch[1], today);
   }
-  if (lastH2Idx >= 0 && !skipQuickAddForPrevH2) html += addQuickAddAt(lines.length);
+  if (lastH2Idx >= 0 && !skipQuickAddForPrevH2) html += addQuickAddAt(lines.length, lastH2SecId);
   canvas.innerHTML = html;
 
   bindCanvasInteractions(canvas, docTitleText);
@@ -1792,12 +1781,21 @@ function bindCanvasInteractions(canvas, docTitleText) {
       renderCanvas();
     });
   });
-  canvas.querySelectorAll('[data-doc-auto-tag]').forEach(btn => {
-    btn.addEventListener('click', async e => {
+
+  // Section header "+ 추가" opens quiet inline add row on demand
+  canvas.querySelectorAll('[data-open-add-sec]').forEach(btn => {
+    btn.addEventListener('click', e => {
       e.stopPropagation();
-      const n = await autoTagScope(currentPath);
-      showToast(`${n}개 항목을 자동 분류했습니다.`);
-      renderCanvas();
+      const secId = btn.dataset.openAddSec;
+      const row = canvas.querySelector(`.add-row[data-add-sec="${secId}"]`);
+      if (!row) return;
+      const willOpen = row.classList.contains('collapsed');
+      canvas.querySelectorAll('.add-row:not(.collapsed)').forEach(r => r.classList.add('collapsed'));
+      if (willOpen) {
+        row.classList.remove('collapsed');
+        const inp = row.querySelector('.add-input');
+        setTimeout(() => inp?.focus(), 20);
+      }
     });
   });
 
@@ -1925,32 +1923,70 @@ function bindCanvasInteractions(canvas, docTitleText) {
   });
 
   // Inline edits (bullet / paragraph / quote — skip no-op saves)
-  canvas.querySelectorAll('[data-edit-line]').forEach(el => {
-    const startEdit = e => {
-      e.stopPropagation();
-      const idx = Number(el.dataset.editLine);
-      const arr = currentContent.split(/\r?\n/);
-      const b = parseBulletLine(arr[idx]);
-      if (!b) return;
-      const inp = document.createElement('input');
-      inp.className = 'inline-edit';
-      inp.value = b.text;
-      el.replaceWith(inp);
-      inp.focus(); inp.select();
-      let saved = false;
-      const commit = async () => {
-        if (saved) return; saved = true;
-        const nextLine = formatBulletLine(b, { text: inp.value });
-        if (nextLine === arr[idx]) { renderCanvas(); return; }
-        arr[idx] = nextLine;
-        await saveNow(arr.join('\n'));
-        renderCanvas();
-      };
-      inp.addEventListener('keydown', ev => { if (ev.key === 'Enter') commit(); if (ev.key === 'Escape') { saved = true; renderCanvas(); } });
-      inp.addEventListener('blur', commit);
+  const startBulletInlineEdit = (el) => {
+    if (!el || !el.isConnected) return;
+    const idx = Number(el.dataset.editLine);
+    const arr = currentContent.split(/\r?\n/);
+    const b = parseBulletLine(arr[idx]);
+    if (!b) return;
+    el.closest('.item')?.classList.remove('actions-open');
+    const inp = document.createElement('input');
+    inp.className = 'inline-edit';
+    inp.value = b.text;
+    el.replaceWith(inp);
+    inp.focus(); inp.select();
+    let saved = false;
+    const commit = async () => {
+      if (saved) return; saved = true;
+      const nextLine = formatBulletLine(b, { text: inp.value });
+      if (nextLine === arr[idx]) { renderCanvas(); return; }
+      arr[idx] = nextLine;
+      await saveNow(arr.join('\n'));
+      renderCanvas();
     };
-    el.addEventListener('dblclick', startEdit);
-    bindDoubleTap(el, startEdit);
+    inp.addEventListener('keydown', ev => { if (ev.key === 'Enter') commit(); if (ev.key === 'Escape') { saved = true; renderCanvas(); } });
+    inp.addEventListener('blur', commit);
+  };
+
+  canvas.querySelectorAll('[data-edit-line]').forEach(el => {
+    const item = el.closest('.item');
+    el.addEventListener('click', e => {
+      if (e.target.closest('a, button, img, input')) return;
+      if (item && item.classList.contains('is-empty')) {
+        e.stopPropagation();
+        startBulletInlineEdit(el);
+        return;
+      }
+      if (!item || !item.querySelector('.item-actions')) return;
+      e.stopPropagation();
+      const wasOpen = item.classList.contains('actions-open');
+      canvas.querySelectorAll('.item.actions-open').forEach(o => o.classList.remove('actions-open'));
+      if (!wasOpen) item.classList.add('actions-open');
+    });
+    el.addEventListener('dblclick', e => {
+      e.stopPropagation();
+      startBulletInlineEdit(el);
+    });
+  });
+
+  canvas.querySelectorAll('[data-toggle-item-actions]').forEach(btn => {
+    btn.addEventListener('click', e => {
+      e.stopPropagation();
+      const item = btn.closest('.item');
+      if (!item) return;
+      const wasOpen = item.classList.contains('actions-open');
+      canvas.querySelectorAll('.item.actions-open').forEach(o => o.classList.remove('actions-open'));
+      if (!wasOpen) item.classList.add('actions-open');
+    });
+  });
+
+  canvas.querySelectorAll('[data-tap-edit-line]').forEach(btn => {
+    btn.addEventListener('click', e => {
+      e.stopPropagation();
+      const item = btn.closest('.item');
+      const textEl = item?.querySelector('[data-edit-line]');
+      if (textEl) startBulletInlineEdit(textEl);
+    });
   });
 
   canvas.querySelectorAll('[data-edit-para]').forEach(el => {
@@ -2003,7 +2039,7 @@ function bindCanvasInteractions(canvas, docTitleText) {
     bindDoubleTap(el, startEdit);
   });
 
-  // Quick Add rows (with smart URL conversion & 1-tap image upload)
+  // Quick Add rows (on-demand via section "+ 추가", manual context selection)
   const syms = [
     { key: 'todo', glyph: '•', md: '- [ ] ' },
     { key: 'priority', glyph: '*', md: '- [ ] * ' },
@@ -2011,12 +2047,11 @@ function bindCanvasInteractions(canvas, docTitleText) {
     { key: 'note', glyph: '–', md: '- `–` ' }
   ];
   const addCtxModes = [
-    { key: 'auto', label: '자동' },
+    { key: 'none', label: '영역' },
     { key: '직장', label: '@직장' },
     { key: '집', label: '@집' },
     { key: '외출', label: '@외출' },
-    { key: '어디서나', label: '@어디서나' },
-    { key: 'none', label: '없음' }
+    { key: '어디서나', label: '@어디서나' }
   ];
 
   canvas.querySelectorAll('.add-row').forEach(row => {
@@ -2026,6 +2061,7 @@ function bindCanvasInteractions(canvas, docTitleText) {
     const inp = row.querySelector('.add-input');
     const linkBtn = row.querySelector('[data-row-link]');
     const imgBtn = row.querySelector('[data-row-img]');
+    const closeBtn = row.querySelector('[data-row-close]');
 
     const insertAtRow = async (rawLine) => {
       let insertAt = Number(row.dataset.insert);
@@ -2035,6 +2071,11 @@ function bindCanvasInteractions(canvas, docTitleText) {
       await saveNow(arr.join('\n'));
       renderCanvas();
     };
+
+    closeBtn?.addEventListener('click', e => {
+      e.stopPropagation();
+      row.classList.add('collapsed');
+    });
 
     btn.addEventListener('click', e => {
       e.stopPropagation();
@@ -2085,6 +2126,10 @@ function bindCanvasInteractions(canvas, docTitleText) {
     });
 
     inp.addEventListener('keydown', async e => {
+      if (e.key === 'Escape') {
+        row.classList.add('collapsed');
+        return;
+      }
       if (e.key === 'Enter' && inp.value.trim()) {
         let entry = inp.value.trim();
         const sym = syms[sIdx];
@@ -2096,8 +2141,7 @@ function bindCanvasInteractions(canvas, docTitleText) {
         }
         if ((sym.key === 'todo' || sym.key === 'priority') && !extractContextTag(entry)) {
           const mode = addCtxModes[cIdx].key;
-          const resolvedCtx = mode === 'auto' ? guessContextTag(entry, docTitleText) : (mode === 'none' ? '' : mode);
-          if (resolvedCtx) entry = `${entry} @${resolvedCtx}`;
+          if (mode && mode !== 'none') entry = `${entry} @${mode}`;
         }
         await insertAtRow(sym.md + entry);
       }
@@ -2426,12 +2470,89 @@ async function maybeScheduleRecurringTask(sourcePath, originalLine, updatedLines
   if (res?.ok) showToast(`🔁 다음 반복(${nextDate})에 자동 추가됨`);
 }
 
-function syncComposeCtxVisibility() {
+function toggleComposeTray(name = '') {
+  activeComposeTray = activeComposeTray === name ? '' : name;
+  document.querySelectorAll('#composeQuickPane [data-tray-panel]').forEach(p => {
+    p.classList.toggle('open', p.dataset.trayPanel === activeComposeTray);
+  });
+  document.querySelectorAll('#qSummaryBar [data-q-tray]').forEach(c => {
+    c.classList.toggle('active', c.dataset.qTray === activeComposeTray);
+  });
+}
+
+function syncComposeSummaryChips() {
+  const isDaily = document.getElementById('qTargetSelect').value === '__daily__';
   const isTask = qSym === 'todo' || qSym === 'priority';
-  const row = document.getElementById('qCtxChips');
-  if (row) row.style.display = isTask ? 'flex' : 'none';
-  const repRow = document.getElementById('qRepeatChips');
-  if (repRow) repRow.style.display = isTask ? 'flex' : 'none';
+
+  // Date chip
+  const dateChip = document.getElementById('qChipDate');
+  if (dateChip) {
+    dateChip.style.display = isDaily ? '' : 'none';
+    if (isDaily) {
+      const today = storage.lastTreeInfo.today || todayStr();
+      const val = document.getElementById('qDateInput').value || today;
+      const wk = formatWeekdayKo(val);
+      let label = `${Number(val.slice(5, 7))}/${Number(val.slice(8, 10))} ${wk}`;
+      if (val === today) label = `오늘 ${wk}`;
+      else if (val === addDaysStr(today, 1)) label = `내일 ${wk}`;
+      dateChip.textContent = label;
+      dateChip.classList.add('set');
+    } else if (activeComposeTray === 'date') {
+      toggleComposeTray('');
+    }
+  }
+
+  // Context chip (explicit manual selection only!)
+  const ctxChip = document.getElementById('qChipCtx');
+  if (ctxChip) {
+    ctxChip.style.display = isTask ? '' : 'none';
+    ctxChip.classList.remove('set', 'ctx-tone', 'ctx-work', 'ctx-home', 'ctx-out', 'ctx-any');
+    if (qCtx && qCtx !== 'none' && CONTEXT_MAP[qCtx]) {
+      const def = CONTEXT_MAP[qCtx];
+      ctxChip.textContent = `@${def.key}`;
+      ctxChip.classList.add('set', 'ctx-tone', def.cls);
+    } else {
+      ctxChip.textContent = '@ 영역';
+    }
+    if (!isTask && activeComposeTray === 'ctx') toggleComposeTray('');
+  }
+
+  // Type chip
+  const typeChip = document.getElementById('qChipType');
+  if (typeChip) {
+    const typeLabels = { todo: '• 할 일', priority: '* 중요', event: '○ 일정', note: '– 메모' };
+    typeChip.textContent = typeLabels[qSym] || '• 할 일';
+    typeChip.classList.toggle('is-prio', qSym === 'priority');
+  }
+
+  // Repeat chip
+  const repChip = document.getElementById('qChipRepeat');
+  if (repChip) {
+    repChip.style.display = isTask ? '' : 'none';
+    repChip.textContent = qRepeat ? `↻ ${qRepeat}` : '↻ 반복';
+    repChip.classList.toggle('set', Boolean(qRepeat));
+    if (!isTask && activeComposeTray === 'repeat') toggleComposeTray('');
+  }
+
+  // Destination summary in quiet footer
+  const destSum = document.getElementById('qDestSummary');
+  if (destSum) {
+    const sel = document.getElementById('qTargetSelect');
+    const secSel = document.getElementById('qSectionSelect');
+    const secTxt = secSel && secSel.value ? ` · ## ${secSel.value}` : '';
+    if (isDaily) {
+      const today = storage.lastTreeInfo.today || todayStr();
+      const val = document.getElementById('qDateInput').value || today;
+      destSum.textContent = `저장: ${val === today ? '오늘 데일리' : val}${secTxt}`;
+    } else {
+      const optLabel = sel.selectedOptions[0]?.textContent || '문서';
+      destSum.textContent = `저장: ${optLabel}${secTxt}`;
+    }
+  }
+}
+
+function syncComposeCtxVisibility() {
+  syncComposeSummaryChips();
 }
 
 function updateQuickDateSuggestion() {
@@ -2446,7 +2567,7 @@ function updateQuickDateSuggestion() {
     return;
   }
   box.style.display = '';
-  box.innerHTML = `<button type="button" class="ctx-pill active" data-apply-suggest-date="${hit.date}">📅 "${escapeHtml(hit.label)}" 감지 → ${hit.date} ${formatWeekdayKo(hit.date)}로 저장</button>`;
+  box.innerHTML = `<button type="button" class="suggest-pill" data-apply-suggest-date="${hit.date}">✦ "${escapeHtml(hit.label)}" 감지 → ${hit.date.slice(5)} ${formatWeekdayKo(hit.date)}로 지정</button>`;
 }
 
 function formatWeekdayKo(dateStr) {
@@ -2468,18 +2589,19 @@ function getEffectiveQuickTargetPath() {
 
 function syncQuickDailyDateUI() {
   const isDaily = document.getElementById('qTargetSelect').value === '__daily__';
-  document.getElementById('qDailyDateField').style.display = isDaily ? '' : 'none';
-  if (!isDaily) return;
-  const today = storage.lastTreeInfo.today || todayStr();
-  const dateInput = document.getElementById('qDateInput');
-  const val = dateInput.value || today;
-  document.getElementById('qDateWeekday').textContent = formatWeekdayKo(val);
-  document.querySelectorAll('#qDateChips [data-q-day-offset], #qDateChips [data-q-month-offset]').forEach(btn => {
-    const expected = btn.dataset.qDayOffset !== undefined
-      ? addDaysStr(today, Number(btn.dataset.qDayOffset))
-      : addMonthsStr(today, Number(btn.dataset.qMonthOffset));
-    btn.classList.toggle('active', val === expected);
-  });
+  if (isDaily) {
+    const today = storage.lastTreeInfo.today || todayStr();
+    const dateInput = document.getElementById('qDateInput');
+    const val = dateInput.value || today;
+    document.getElementById('qDateWeekday').textContent = formatWeekdayKo(val);
+    document.querySelectorAll('#qDateChips [data-q-day-offset], #qDateChips [data-q-month-offset]').forEach(btn => {
+      const expected = btn.dataset.qDayOffset !== undefined
+        ? addDaysStr(today, Number(btn.dataset.qDayOffset))
+        : addMonthsStr(today, Number(btn.dataset.qMonthOffset));
+      btn.classList.toggle('active', val === expected);
+    });
+  }
+  syncComposeSummaryChips();
 }
 
 function populateComposeTargets(preferredPath = '') {
@@ -2510,8 +2632,8 @@ function populateComposeTargets(preferredPath = '') {
       sel.value = preferredPath;
     }
   }
-  syncQuickDailyDateUI();
   populateComposeSections(getEffectiveQuickTargetPath(), Boolean(extractYoutubeId(document.getElementById('qContentInput').value)));
+  syncQuickDailyDateUI();
 }
 
 function setComposeTab(tab) {
@@ -2519,6 +2641,10 @@ function setComposeTab(tab) {
   document.querySelectorAll('[data-compose-tab]').forEach(b => b.classList.toggle('active', b.dataset.composeTab === tab));
   document.getElementById('composeQuickPane').style.display = tab === 'quick' ? '' : 'none';
   document.getElementById('composeNotePane').style.display = tab === 'note' ? '' : 'none';
+  const submitBtn = document.getElementById('btnComposeSubmit');
+  if (submitBtn && !submitBtn.disabled) {
+    submitBtn.textContent = tab === 'note' ? '만들기' : '저장';
+  }
 }
 
 function renderComposeAttachments(tab) {
@@ -2538,7 +2664,7 @@ async function addComposeAttachment(file, tab) {
     if (tab === 'quick') qAttachments.push(item);
     else nAttachments.push(item);
     renderComposeAttachments(tab);
-    statusEl.textContent = `준비됨 (${Math.max(1, Math.round(c.size / 1024))}KB ${c.ext.toUpperCase()} · EXIF 제거)`;
+    statusEl.textContent = `준비됨 (${Math.max(1, Math.round(c.size / 1024))}KB ${c.ext.toUpperCase()})`;
   } catch (err) {
     statusEl.textContent = err.message || '압축 실패';
   }
@@ -2548,6 +2674,11 @@ function openComposeModal({ tab = 'quick', noteType = 'inbox', prefillText = '',
   qAttachments = [];
   nAttachments = [];
   qRepeat = '';
+  qCtx = 'none';
+  activeComposeTray = '';
+  document.querySelectorAll('#composeQuickPane [data-tray-panel]').forEach(p => p.classList.remove('open'));
+  document.querySelectorAll('#qSummaryBar [data-q-tray]').forEach(c => c.classList.remove('active'));
+  document.querySelectorAll('#qCtxChips [data-q-ctx]').forEach(b => b.classList.toggle('active', b.dataset.qCtx === 'none'));
   document.querySelectorAll('#qRepeatChips [data-q-repeat]').forEach(b => b.classList.toggle('active', b.dataset.qRepeat === ''));
   renderComposeAttachments('quick');
   renderComposeAttachments('note');
@@ -2559,7 +2690,6 @@ function openComposeModal({ tab = 'quick', noteType = 'inbox', prefillText = '',
   document.getElementById('nTypeSelect').value = noteType;
   document.getElementById('nDateInput').value = storage.lastTreeInfo.today || todayStr();
   updateNoteTypeFields();
-  syncComposeCtxVisibility();
   populateComposeTargets(preferredTarget || (viewMode === 'file' ? currentPath : ''));
   updateQuickDateSuggestion();
   setComposeTab(tab);
@@ -2578,21 +2708,48 @@ function updateNoteTypeFields() {
   document.getElementById('nTitleField').style.display = (t === 'inbox' || t === 'collection') ? '' : 'none';
   document.getElementById('nDateField').style.display = (t === 'daily' || t === 'monthly') ? '' : 'none';
   document.getElementById('nDateLabel').textContent = t === 'monthly' ? '대상 월 (해당 월의 아무 날짜 선택)' : '날짜';
+  document.querySelectorAll('#nTypeChips [data-n-type]').forEach(b => {
+    b.classList.toggle('set', b.dataset.nType === t);
+  });
+  const destMap = {
+    inbox: '저장: bujo/inbox/',
+    collection: '저장: bujo/collections/ (목차 자동 연결)',
+    daily: '저장: bujo/daily/',
+    monthly: '저장: bujo/ 월간 로그 (퓨처 로그 반영)'
+  };
+  const nDest = document.getElementById('nDestSummary');
+  if (nDest) nDest.textContent = destMap[t] || '';
 }
 
 document.getElementById('btnCompose').addEventListener('click', () => openComposeModal({ tab: 'quick' }));
 document.getElementById('btnNewInbox').addEventListener('click', () => { closeMobileDrawer(); openComposeModal({ tab: 'note', noteType: 'inbox' }); });
 document.getElementById('btnNewCol').addEventListener('click', () => { closeMobileDrawer(); openComposeModal({ tab: 'note', noteType: 'collection' }); });
 document.getElementById('btnCloseCompose').addEventListener('click', closeComposeModal);
-document.getElementById('btnComposeCancel').addEventListener('click', closeComposeModal);
 document.getElementById('composeModal').addEventListener('click', e => { if (e.target.id === 'composeModal') closeComposeModal(); });
 document.querySelectorAll('[data-compose-tab]').forEach(b => b.addEventListener('click', () => setComposeTab(b.dataset.composeTab)));
 document.getElementById('nTypeSelect').addEventListener('change', updateNoteTypeFields);
+document.getElementById('nTypeChips')?.addEventListener('click', e => {
+  const btn = e.target.closest('[data-n-type]');
+  if (!btn) return;
+  document.getElementById('nTypeSelect').value = btn.dataset.nType;
+  updateNoteTypeFields();
+});
+
+// Summary chip bar & destination footer toggle trays cleanly
+document.getElementById('composeQuickPane')?.addEventListener('click', e => {
+  const trayBtn = e.target.closest('[data-q-tray]');
+  if (trayBtn) {
+    e.stopPropagation();
+    toggleComposeTray(trayBtn.dataset.qTray);
+  }
+});
+
 document.getElementById('qTargetSelect').addEventListener('change', () => {
+  populateComposeSections(getEffectiveQuickTargetPath(), Boolean(extractYoutubeId(document.getElementById('qContentInput').value)));
   syncQuickDailyDateUI();
   updateQuickDateSuggestion();
-  populateComposeSections(getEffectiveQuickTargetPath(), Boolean(extractYoutubeId(document.getElementById('qContentInput').value)));
 });
+document.getElementById('qSectionSelect').addEventListener('change', syncComposeSummaryChips);
 document.getElementById('qDateChips')?.addEventListener('click', e => {
   const btn = e.target.closest('[data-q-day-offset], [data-q-month-offset]');
   if (!btn) return;
@@ -2601,14 +2758,15 @@ document.getElementById('qDateChips')?.addEventListener('click', e => {
     ? addDaysStr(today, Number(btn.dataset.qDayOffset))
     : addMonthsStr(today, Number(btn.dataset.qMonthOffset));
   document.getElementById('qDateInput').value = nextDate;
+  populateComposeSections(getEffectiveQuickTargetPath(), Boolean(extractYoutubeId(document.getElementById('qContentInput').value)));
   syncQuickDailyDateUI();
   updateQuickDateSuggestion();
-  populateComposeSections(getEffectiveQuickTargetPath(), Boolean(extractYoutubeId(document.getElementById('qContentInput').value)));
+  toggleComposeTray('');
 });
 document.getElementById('qDateInput')?.addEventListener('change', () => {
+  populateComposeSections(getEffectiveQuickTargetPath(), Boolean(extractYoutubeId(document.getElementById('qContentInput').value)));
   syncQuickDailyDateUI();
   updateQuickDateSuggestion();
-  populateComposeSections(getEffectiveQuickTargetPath(), Boolean(extractYoutubeId(document.getElementById('qContentInput').value)));
 });
 
 document.getElementById('qContentInput')?.addEventListener('input', updateQuickDateSuggestion);
@@ -2617,8 +2775,8 @@ document.getElementById('qDateSuggest')?.addEventListener('click', e => {
   if (!btn) return;
   document.getElementById('qTargetSelect').value = '__daily__';
   document.getElementById('qDateInput').value = btn.dataset.applySuggestDate;
-  syncQuickDailyDateUI();
   populateComposeSections(getEffectiveQuickTargetPath(), Boolean(extractYoutubeId(document.getElementById('qContentInput').value)));
+  syncQuickDailyDateUI();
   updateQuickDateSuggestion();
 });
 
@@ -2627,20 +2785,25 @@ document.getElementById('qMetaChips').addEventListener('click', e => {
   if (!btn) return;
   qSym = btn.dataset.qSym;
   document.querySelectorAll('#qMetaChips [data-q-sym]').forEach(b => b.classList.toggle('active', b === btn));
-  syncComposeCtxVisibility();
   populateComposeSections(getEffectiveQuickTargetPath(), Boolean(extractYoutubeId(document.getElementById('qContentInput').value)));
+  syncComposeCtxVisibility();
+  toggleComposeTray('');
 });
 document.getElementById('qCtxChips').addEventListener('click', e => {
   const btn = e.target.closest('[data-q-ctx]');
   if (!btn) return;
   qCtx = btn.dataset.qCtx;
   document.querySelectorAll('#qCtxChips [data-q-ctx]').forEach(b => b.classList.toggle('active', b === btn));
+  syncComposeSummaryChips();
+  toggleComposeTray('');
 });
 document.getElementById('qRepeatChips')?.addEventListener('click', e => {
   const btn = e.target.closest('[data-q-repeat]');
   if (!btn) return;
   qRepeat = btn.dataset.qRepeat;
   document.querySelectorAll('#qRepeatChips [data-q-repeat]').forEach(b => b.classList.toggle('active', b === btn));
+  syncComposeSummaryChips();
+  toggleComposeTray('');
 });
 
 document.getElementById('btnQAttachImg').addEventListener('click', () => triggerFilePicker(files => addComposeAttachment(files[0], 'quick')));
@@ -2735,8 +2898,7 @@ document.getElementById('btnComposeSubmit').addEventListener('click', async () =
         const prefix = { todo: '- [ ] ', priority: '- [ ] * ', event: '- `○` ', note: '- `–` ' }[qSym] || '- [ ] ';
         let line = text;
         if ((qSym === 'todo' || qSym === 'priority') && !extractContextTag(line)) {
-          const resolvedCtx = qCtx === 'auto' ? guessContextTag(line) : (qCtx === 'none' ? '' : qCtx);
-          if (resolvedCtx) line = `${line} @${resolvedCtx}`;
+          if (qCtx && qCtx !== 'none') line = `${line} @${qCtx}`;
         }
         if ((qSym === 'todo' || qSym === 'priority') && qRepeat && !parseRepeatTag(line)) {
           line = `${line} #${qRepeat}`;
@@ -2839,7 +3001,7 @@ document.getElementById('btnComposeSubmit').addEventListener('click', async () =
     }
   } finally {
     btn.disabled = false;
-    btn.textContent = '저장';
+    btn.textContent = composeTab === 'note' ? '만들기' : '저장';
   }
 });
 
@@ -2887,28 +3049,71 @@ document.getElementById('btnSidebar').addEventListener('click', e => {
   e.currentTarget.classList.toggle('active', !hidden);
   if (isNarrowViewport()) document.body.classList.toggle('mobile-drawer-open', !hidden);
 });
-document.getElementById('btnFocus').addEventListener('click', e => {
-  const on = document.body.classList.toggle('focus-mode');
-  e.currentTarget.classList.toggle('active', on);
-  localStorage.setItem('bw_focus', on ? '1' : '0');
+function syncMoreMenuLabels() {
+  const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+  setVal('menuRawVal', rawMode ? '켜짐' : '꺼짐');
+  setVal('menuThemeVal', document.body.classList.contains('dark') ? '다크' : '라이트');
+  setVal('menuPreviewVal', previewEnabled ? '켜짐' : '꺼짐');
+  setVal('menuFocusVal', document.body.classList.contains('focus-mode') ? '켜짐' : '꺼짐');
+}
+
+function closeMoreMenu() {
+  document.getElementById('moreMenuWrap')?.classList.remove('open');
+  document.getElementById('btnMoreMenu')?.setAttribute('aria-expanded', 'false');
+}
+
+document.getElementById('btnMoreMenu')?.addEventListener('click', e => {
+  e.stopPropagation();
+  const wrap = document.getElementById('moreMenuWrap');
+  const next = !wrap.classList.contains('open');
+  wrap.classList.toggle('open', next);
+  e.currentTarget.setAttribute('aria-expanded', next ? 'true' : 'false');
+  syncMoreMenuLabels();
 });
-document.getElementById('btnRaw').addEventListener('click', async e => {
+document.getElementById('moreMenuPop')?.addEventListener('click', e => e.stopPropagation());
+
+async function toggleRawMode() {
   if (viewMode === 'contexts') { showToast('개별 문서에서 MD 원문을 열 수 있습니다.'); return; }
   const flushRes = await flushPendingSave();
   if (flushRes && !flushRes.ok) return;
   rawMode = !rawMode;
-  e.currentTarget.classList.toggle('active', rawMode);
+  document.getElementById('btnRaw')?.classList.toggle('active', rawMode);
+  syncMoreMenuLabels();
   renderCanvas();
-});
+}
+
+function toggleFocusMode() {
+  const on = document.body.classList.toggle('focus-mode');
+  document.getElementById('btnFocus')?.classList.toggle('active', on);
+  localStorage.setItem('bw_focus', on ? '1' : '0');
+  syncMoreMenuLabels();
+}
+
+function toggleThemeMode() {
+  const isDark = document.body.classList.toggle('dark');
+  document.getElementById('btnTheme').textContent = isDark ? '☀' : '☾';
+  localStorage.setItem('bw_dark', isDark ? '1' : '0');
+  updateThemeColorMeta();
+  syncMoreMenuLabels();
+}
+
+document.getElementById('btnFocus').addEventListener('click', toggleFocusMode);
+document.getElementById('btnRaw').addEventListener('click', toggleRawMode);
 function togglePreviewMode() {
   previewEnabled = !previewEnabled;
   document.body.classList.toggle('hide-previews', !previewEnabled);
   syncPreviewButtons();
+  syncMoreMenuLabels();
   localStorage.setItem('bw_preview', previewEnabled ? '1' : '0');
   if (previewEnabled) hydratePreviews();
 }
 document.getElementById('btnPreview').addEventListener('click', togglePreviewMode);
 document.getElementById('btnMobilePreview')?.addEventListener('click', togglePreviewMode);
+document.getElementById('btnMenuRaw')?.addEventListener('click', () => { closeMoreMenu(); toggleRawMode(); });
+document.getElementById('btnMenuTheme')?.addEventListener('click', () => { closeMoreMenu(); toggleThemeMode(); });
+document.getElementById('btnMenuPreview')?.addEventListener('click', () => { closeMoreMenu(); togglePreviewMode(); });
+document.getElementById('btnMenuFocus')?.addEventListener('click', () => { closeMoreMenu(); toggleFocusMode(); });
+syncMoreMenuLabels();
 
 // In-app dialog modal handlers
 document.getElementById('btnDialogClose').addEventListener('click', () => {
@@ -2935,21 +3140,20 @@ document.getElementById('dialogModal').addEventListener('click', e => {
     closeAppDialog(isPrompt ? null : false);
   }
 });
-document.getElementById('btnTheme').addEventListener('click', e => {
-  const isDark = document.body.classList.toggle('dark');
-  e.currentTarget.textContent = isDark ? '☀' : '☾';
-  localStorage.setItem('bw_dark', isDark ? '1' : '0');
-  updateThemeColorMeta();
-});
+document.getElementById('btnTheme').addEventListener('click', toggleThemeMode);
 document.querySelectorAll('[data-font]').forEach(btn => btn.addEventListener('click', () => applyFont(btn.dataset.font)));
 
 document.getElementById('lightbox').addEventListener('click', () => {
   document.getElementById('lightbox').classList.remove('open');
   document.getElementById('lightboxImg').src = '';
 });
-document.addEventListener('click', () => {
+document.addEventListener('click', e => {
+  closeMoreMenu();
   document.querySelectorAll('.ctx-chip-wrap.open, .triage-wrap.picker-open, .triage-wrap.col-open')
     .forEach(w => w.classList.remove('open', 'picker-open', 'col-open'));
+  if (!e.target.closest('.item.actions-open')) {
+    document.querySelectorAll('.item.actions-open').forEach(i => i.classList.remove('actions-open'));
+  }
 });
 document.addEventListener('keydown', e => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {

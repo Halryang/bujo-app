@@ -13,7 +13,7 @@
 <link rel="apple-touch-icon" href="./icon-192.png">
 <title>BuJo · Byword Edition</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23221C15'/%3E%3Crect x='14' y='12' width='36' height='40' rx='5' fill='none' stroke='%23EEB556' stroke-width='4.5'/%3E%3Crect x='14' y='12' width='7' height='40' rx='2' fill='%23EEB556'/%3E%3Ccircle cx='28' cy='24' r='2.5' fill='%23EEB556'/%3E%3Cline x1='34' y1='24' x2='44' y2='24' stroke='%23F5ECD8' stroke-width='3.5' stroke-linecap='round'/%3E%3Ccircle cx='28' cy='33' r='2.5' fill='%23EEB556'/%3E%3Cline x1='34' y1='33' x2='44' y2='33' stroke='%23F5ECD8' stroke-width='3.5' stroke-linecap='round'/%3E%3Ccircle cx='28' cy='42' r='2.5' fill='%23EEB556'/%3E%3Cline x1='34' y1='42' x2='40' y2='42' stroke='%23F5ECD8' stroke-width='3.5' stroke-linecap='round'/%3E%3C/svg%3E">
-<link rel="stylesheet" href="./styles.css?v=20261231105954">
+<link rel="stylesheet" href="./styles.css?v=20261231122158">
 </head>
 <body>
 <div class="app">
@@ -27,13 +27,23 @@
     </div>
 
     <div class="title-center">
+      <i class="save-dot" id="saveDot" aria-hidden="true"></i>
       <span class="path" id="docPath"></span><span id="docName">불러오는 중...</span>
       <span class="save-pill" id="savePill"></span>
     </div>
 
     <div class="controls">
-      <button class="btn" id="btnSearch" title="전역 검색 (Ctrl+K)">🔍<span class="hide-mobile-lbl"> 검색</span></button>
+      <button class="btn" id="btnSearch" title="전역 검색 (Ctrl+K)">⌕<span class="hide-mobile-lbl"> 검색</span></button>
       <button class="btn" id="btnMigrate" title="이전 미완료 이월 리뷰">⇄<span class="hide-mobile-lbl"> 이월</span><span class="btn-badge" id="migBadge" style="display:none"></span></button>
+      <div class="more-menu-wrap" id="moreMenuWrap">
+        <button class="btn mobile-only-btn" id="btnMoreMenu" title="화면 · 원문 · 테마" aria-expanded="false">⋯</button>
+        <div class="more-menu-pop" id="moreMenuPop">
+          <button type="button" class="more-menu-item" id="btnMenuRaw"><span>MD 원문 편집</span><span class="more-menu-val" id="menuRawVal">꺼짐</span></button>
+          <button type="button" class="more-menu-item" id="btnMenuTheme"><span>화면 테마</span><span class="more-menu-val" id="menuThemeVal">라이트</span></button>
+          <button type="button" class="more-menu-item" id="btnMenuPreview"><span>이미지·링크 미리보기</span><span class="more-menu-val" id="menuPreviewVal">켜짐</span></button>
+          <button type="button" class="more-menu-item" id="btnMenuFocus"><span>포커스 모드</span><span class="more-menu-val" id="menuFocusVal">꺼짐</span></button>
+        </div>
+      </div>
       <button class="btn primary-pill" id="btnCompose" title="새 노트 · 빠른 기록 · 이미지/링크 추가">＋<span class="hide-mobile-lbl"> 기록</span></button>
       <div class="sep"></div>
       <button class="btn" data-font="sans">Sans</button>
@@ -183,107 +193,141 @@
   </div>
 </div>
 
-<!-- Unified Quick Compose / New Note Sheet -->
+<!-- Unified Quick Compose / New Note Sheet (Text-First Byword Minimal) -->
 <div class="modal-overlay top-aligned" id="composeModal">
-  <div class="modal-card">
-    <div class="modal-head">
-      <h2>＋ 빠른 기록 · 새 노트</h2>
-      <button type="button" class="modal-close" id="btnCloseCompose">×</button>
-    </div>
-    <div class="tab-bar">
-      <button type="button" class="tab-btn active" data-compose-tab="quick">빠른 항목 추가</button>
-      <button type="button" class="tab-btn" data-compose-tab="note">새 노트 작성</button>
-    </div>
-    <div class="modal-body" id="composeQuickPane">
-      <div class="field">
-        <label>저장 위치</label>
-        <select id="qTargetSelect"></select>
+  <div class="modal-card compose-card">
+    <div class="compose-head">
+      <button type="button" class="modal-close" id="btnCloseCompose" title="닫기">×</button>
+      <div class="seg-tabs">
+        <button type="button" class="seg-btn active" data-compose-tab="quick">빠른 기록</button>
+        <button type="button" class="seg-btn" data-compose-tab="note">새 노트</button>
       </div>
-      <div class="field" id="qDailyDateField">
-        <label>날짜 <span id="qDateWeekday" style="color:var(--bw-accent);font-weight:600;margin-left:4px"></span></label>
-        <div class="chip-row" id="qDateChips" style="margin-bottom:6px">
+      <button type="button" class="compose-save-btn" id="btnComposeSubmit">저장</button>
+    </div>
+
+    <!-- Tab 1: Quick Capture (Write First -> Summary Chips -> Expandable Tray) -->
+    <div class="compose-pane" id="composeQuickPane">
+      <div class="compose-write-area">
+        <textarea id="qContentInput" class="compose-textarea" rows="3" placeholder="무엇을 기록할까요? (URL 붙여넣기 가능)"></textarea>
+        <div id="qDateSuggest" class="compose-suggest" style="display:none"></div>
+        <div class="attach-preview-list" id="qAttachList"></div>
+      </div>
+
+      <!-- 1-Line Summary Chip Strip -->
+      <div class="compose-chip-bar" id="qSummaryBar">
+        <button type="button" class="c-chip set" id="qChipDate" data-q-tray="date">오늘</button>
+        <button type="button" class="c-chip" id="qChipCtx" data-q-tray="ctx">@ 영역</button>
+        <button type="button" class="c-chip set" id="qChipType" data-q-tray="type">• 할 일</button>
+        <button type="button" class="c-chip" id="qChipRepeat" data-q-tray="repeat">↻ 반복</button>
+        <button type="button" class="c-chip" id="qChipDest" data-q-tray="dest">⋯ 위치</button>
+      </div>
+
+      <!-- Expandable Sub-Trays (All collapsed by default -> zero scroll!) -->
+      <div class="compose-tray" id="qTrayDate" data-tray-panel="date">
+        <div class="tray-head">
+          <span>날짜 선택 <strong id="qDateWeekday" style="color:var(--bw-accent);margin-left:4px"></strong></span>
+        </div>
+        <div class="chip-row" id="qDateChips" style="margin-bottom:8px">
           <button type="button" class="ctx-pill active" data-q-day-offset="0">오늘</button>
-          <button type="button" class="ctx-pill" data-q-day-offset="1">내일 (+1일)</button>
+          <button type="button" class="ctx-pill" data-q-day-offset="1">내일</button>
           <button type="button" class="ctx-pill" data-q-day-offset="2">+2일</button>
           <button type="button" class="ctx-pill" data-q-day-offset="3">+3일</button>
           <button type="button" class="ctx-pill" data-q-day-offset="7">+1주</button>
           <button type="button" class="ctx-pill" data-q-month-offset="1">+1달</button>
         </div>
-        <input id="qDateInput" type="date" />
+        <input id="qDateInput" class="tray-input" type="date" />
       </div>
-      <div class="field" id="qSectionField">
-        <label>추가할 섹션</label>
-        <select id="qSectionSelect"></select>
+
+      <div class="compose-tray" id="qTrayCtx" data-tray-panel="ctx">
+        <div class="tray-head"><span>영역 선택 (직접 지정)</span></div>
+        <div class="chip-row" id="qCtxChips">
+          <button type="button" class="ctx-pill ctx-tone ctx-work" data-q-ctx="직장">@직장</button>
+          <button type="button" class="ctx-pill ctx-tone ctx-home" data-q-ctx="집">@집</button>
+          <button type="button" class="ctx-pill ctx-tone ctx-out" data-q-ctx="외출">@외출</button>
+          <button type="button" class="ctx-pill ctx-tone ctx-any" data-q-ctx="어디서나">@어디서나</button>
+          <button type="button" class="ctx-pill active" data-q-ctx="none">없음</button>
+        </div>
       </div>
-      <div class="field">
-        <label>유형 · 영역</label>
+
+      <div class="compose-tray" id="qTrayType" data-tray-panel="type">
+        <div class="tray-head"><span>항목 유형</span></div>
         <div class="chip-row" id="qMetaChips">
           <button type="button" class="ctx-pill active" data-q-sym="todo">• 할 일</button>
           <button type="button" class="ctx-pill" data-q-sym="priority">* 중요</button>
           <button type="button" class="ctx-pill" data-q-sym="event">○ 일정</button>
           <button type="button" class="ctx-pill" data-q-sym="note">– 메모</button>
         </div>
-        <div class="chip-row" id="qCtxChips" style="margin-top:6px">
-          <button type="button" class="ctx-pill active" data-q-ctx="auto">영역 자동</button>
-          <button type="button" class="ctx-pill ctx-tone ctx-work" data-q-ctx="직장">@직장</button>
-          <button type="button" class="ctx-pill ctx-tone ctx-home" data-q-ctx="집">@집</button>
-          <button type="button" class="ctx-pill ctx-tone ctx-out" data-q-ctx="외출">@외출</button>
-          <button type="button" class="ctx-pill ctx-tone ctx-any" data-q-ctx="어디서나">@어디서나</button>
-          <button type="button" class="ctx-pill" data-q-ctx="none">없음</button>
-        </div>
-        <div class="chip-row" id="qRepeatChips" style="margin-top:6px">
+      </div>
+
+      <div class="compose-tray" id="qTrayRepeat" data-tray-panel="repeat">
+        <div class="tray-head"><span>완료 시 자동 반복</span></div>
+        <div class="chip-row" id="qRepeatChips">
           <button type="button" class="ctx-pill active" data-q-repeat="">반복 없음</button>
-          <button type="button" class="ctx-pill" data-q-repeat="매일">🔁 매일</button>
-          <button type="button" class="ctx-pill" data-q-repeat="매주">🔁 매주</button>
-          <button type="button" class="ctx-pill" data-q-repeat="매달">🔁 매달</button>
+          <button type="button" class="ctx-pill" data-q-repeat="매일">매일</button>
+          <button type="button" class="ctx-pill" data-q-repeat="매주">매주</button>
+          <button type="button" class="ctx-pill" data-q-repeat="매달">매달</button>
         </div>
       </div>
-      <div class="field">
-        <label>내용 (URL 붙여넣기 · 스크린샷 Ctrl+V 가능)</label>
-        <textarea id="qContentInput" rows="3" placeholder="할 일, 메모, 유튜브/웹페이지 URL을 입력하세요..."></textarea>
-        <div id="qDateSuggest" style="display:none;margin-top:6px"></div>
-        <div class="media-bar">
-          <button type="button" class="triage-btn" id="btnQAttachImg">🖼️ 사진/이미지 첨부</button>
-          <button type="button" class="triage-btn" id="btnQSmartLink">🔗 URL 제목 자동 변환</button>
-          <span id="qAttachStatus" style="font-size:11px;color:var(--bw-syntax)"></span>
+
+      <div class="compose-tray" id="qTrayDest" data-tray-panel="dest">
+        <div class="field" style="margin-bottom:8px">
+          <label>저장 위치</label>
+          <select id="qTargetSelect"></select>
         </div>
-        <div class="attach-preview-list" id="qAttachList"></div>
+        <div class="field" id="qSectionField" style="margin-bottom:0">
+          <label>추가할 섹션</label>
+          <select id="qSectionSelect"></select>
+        </div>
+      </div>
+
+      <!-- Quiet Utility Bar -->
+      <div class="compose-util-bar">
+        <button type="button" class="compose-dest-summary" id="qDestSummary" data-q-tray="dest">데일리 · ## 할 일</button>
+        <div class="compose-util-actions">
+          <span id="qAttachStatus" class="compose-attach-status"></span>
+          <button type="button" class="util-text-btn" id="btnQAttachImg" title="사진/이미지 첨부">사진</button>
+          <button type="button" class="util-text-btn" id="btnQSmartLink" title="URL 제목 자동 변환">URL 변환</button>
+        </div>
       </div>
     </div>
 
-    <div class="modal-body" id="composeNotePane" style="display:none">
-      <div class="field">
-        <label>노트 종류</label>
-        <select id="nTypeSelect">
-          <option value="inbox">인박스 노트 (bujo/inbox/)</option>
-          <option value="collection">컬렉션 (bujo/collections/ · 목차 자동 연결)</option>
-          <option value="daily">데일리 로그 (특정 날짜)</option>
-          <option value="monthly">월간 로그 (퓨처 로그 일정 자동 가져오기)</option>
-        </select>
-      </div>
-      <div class="field" id="nTitleField">
-        <label>제목</label>
-        <input id="nTitleInput" placeholder="예: 위스키 시음 노트, 2027 가족 버킷리스트..." />
-      </div>
-      <div class="field" id="nDateField" style="display:none">
-        <label id="nDateLabel">날짜</label>
-        <input id="nDateInput" type="date" />
-      </div>
-      <div class="field" id="nBodyField">
-        <label>본문 (선택 · 이미지 첨부 및 URL 변환 가능)</label>
-        <textarea id="nBodyInput" rows="5" placeholder="- [ ] 첫 번째 항목&#10;- `–` 메모나 링크..."></textarea>
-        <div class="media-bar">
-          <button type="button" class="triage-btn" id="btnNAttachImg">🖼️ 사진/이미지 첨부</button>
-          <button type="button" class="triage-btn" id="btnNSmartLink">🔗 URL 제목 자동 변환</button>
-          <span id="nAttachStatus" style="font-size:11px;color:var(--bw-syntax)"></span>
+    <!-- Tab 2: New Note Creation (Title & Body First -> Note Type Below) -->
+    <div class="compose-pane" id="composeNotePane" style="display:none">
+      <div class="compose-write-area">
+        <div id="nTitleField">
+          <input id="nTitleInput" class="compose-title-input" placeholder="새 노트 제목 (예: 2027 가족 버킷리스트...)" autocomplete="off" />
+        </div>
+        <div id="nDateField" style="display:none;margin-bottom:10px">
+          <label id="nDateLabel" style="display:block;font-size:11.5px;color:var(--bw-text-soft);margin-bottom:4px">날짜</label>
+          <input id="nDateInput" class="tray-input" type="date" />
+        </div>
+        <div id="nBodyField">
+          <textarea id="nBodyInput" class="compose-textarea" rows="5" placeholder="내용을 자유롭게 적어보세요 (선택 · URL 붙여넣기 가능)..."></textarea>
         </div>
         <div class="attach-preview-list" id="nAttachList"></div>
       </div>
-    </div>
 
-    <div class="modal-foot">
-      <button type="button" class="gh-btn" id="btnComposeCancel">취소</button>
-      <button type="button" class="gh-btn primary" id="btnComposeSubmit">저장</button>
+      <div class="compose-chip-bar" id="nTypeChips">
+        <button type="button" class="c-chip set" data-n-type="inbox">인박스</button>
+        <button type="button" class="c-chip" data-n-type="collection">컬렉션 (목차 연결)</button>
+        <button type="button" class="c-chip" data-n-type="daily">데일리 로그</button>
+        <button type="button" class="c-chip" data-n-type="monthly">월간 로그</button>
+      </div>
+      <select id="nTypeSelect" style="display:none" aria-hidden="true">
+        <option value="inbox">인박스 노트 (bujo/inbox/)</option>
+        <option value="collection">컬렉션 (bujo/collections/ · 목차 자동 연결)</option>
+        <option value="daily">데일리 로그 (특정 날짜)</option>
+        <option value="monthly">월간 로그 (퓨처 로그 일정 자동 가져오기)</option>
+      </select>
+
+      <div class="compose-util-bar">
+        <span class="compose-dest-summary" id="nDestSummary">저장: bujo/inbox/</span>
+        <div class="compose-util-actions">
+          <span id="nAttachStatus" class="compose-attach-status"></span>
+          <button type="button" class="util-text-btn" id="btnNAttachImg" title="사진/이미지 첨부">사진</button>
+          <button type="button" class="util-text-btn" id="btnNSmartLink" title="URL 제목 자동 변환">URL 변환</button>
+        </div>
+      </div>
     </div>
   </div>
 </div>
@@ -450,6 +494,6 @@
   </div>
 </div>
 
-<script type="module" src="./js/app.js?v=20261231105954"></script>
+<script type="module" src="./js/app.js?v=20261231122158"></script>
 </body>
 </html>

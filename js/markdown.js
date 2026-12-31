@@ -1,22 +1,21 @@
 // XSS-safe Markdown, BuJo inline/block rendering, YAML frontmatter, and Callout UI builders.
 
-import { CONTEXT_DEFS, CONTEXT_MAP, escapeAttr, escapeHtml, resolveRelativePath } from './bujo-core.js?v=20261231105954';
+import { CONTEXT_DEFS, CONTEXT_MAP, escapeAttr, escapeHtml, resolveRelativePath } from './bujo-core.js?v=20261231122158';
 
 export function formatAtLabelHtml(name, cls = '') {
   const toneCls = cls ? ` ctx-tone ${cls}` : '';
   return `<span class="at-label${toneCls}"><span class="at-sigil">@</span>${escapeHtml(name)}</span>`;
 }
 
-export function buildContextChipHtml(ctx, lineIdx, suggested, taskPath) {
+export function buildContextChipHtml(ctx, lineIdx, _suggested, taskPath) {
   const def = ctx ? CONTEXT_MAP[ctx] : null;
   const chipCls = def ? def.cls : 'ctx-none';
   const chipLabel = def ? `<span class="at-sigil">@</span>${escapeHtml(def.key)}` : '+ 영역';
-  const tip = def ? '클릭해 영역 변경' : `클릭해 영역 지정${suggested ? ` (추천: @${suggested})` : ''}`;
+  const tip = def ? '클릭해 영역 변경' : '클릭해 영역 지정';
   const pathAttr = taskPath ? ` data-ctx-path="${escapeAttr(taskPath)}"` : '';
   const opts = CONTEXT_DEFS.map(c => {
     const sel = c.key === ctx ? ' selected' : '';
-    const sug = !ctx && suggested === c.key ? ' · 추천' : '';
-    return `<button type="button" class="ctx-opt${sel}" data-set-ctx="${c.key}"><span class="nav-ctx-dot" style="background:${c.dot};margin-right:0"></span>${formatAtLabelHtml(c.key, c.cls)}${sug}</button>`;
+    return `<button type="button" class="ctx-opt${sel}" data-set-ctx="${c.key}"><span class="nav-ctx-dot" style="background:${c.dot};margin-right:0"></span>${formatAtLabelHtml(c.key, c.cls)}</button>`;
   }).join('');
   const clearBtn = ctx ? `<button type="button" class="ctx-opt clear" data-set-ctx="">영역 해제</button>` : '';
   return (

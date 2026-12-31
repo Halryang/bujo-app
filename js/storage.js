@@ -1,7 +1,7 @@
 // Unified Storage Adapter: Local Node/PS Server vs GitHub REST API (PWA).
 // Handles incremental caching, optimistic conflict detection, asset uploads, and async sync.
 
-import { computeFileMeta, todayStr } from './bujo-core.js?v=20261231105954';
+import { computeFileMeta, todayStr } from './bujo-core.js?v=20261231122158';
 
 const IS_LOCAL_SERVER = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname) && !location.search.includes('mode=github');
 export const IS_GITHUB_MODE = !IS_LOCAL_SERVER;

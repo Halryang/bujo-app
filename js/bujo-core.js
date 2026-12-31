@@ -1,7 +1,7 @@
 // Single source of truth for Bullet Journal parsing, formatting, templates,
 // context tagging, migration logic, and vault search.
 
-import { carryHabitsForNewMonth } from './habits.js?v=20261231105954';
+import { carryHabitsForNewMonth } from './habits.js?v=20261231122158';
 
 export const CONTEXT_DEFS = [
   { key: '직장', label: '@직장', title: '직장', desc: '사무실 · 업무', cls: 'ctx-work', dot: 'var(--bw-accent)' },

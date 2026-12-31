@@ -1,7 +1,7 @@
 // Pure, Node-testable Habit Tracker module (Approach A: stored inside bujo/YYYY-MM.md under "## 이달의 습관").
 // Zero DOM / window globals; all user-supplied text is escaped before HTML output.
 
-import { escapeAttr, escapeHtml, findH2Range } from './bujo-core.js?v=20261231105954';
+import { escapeAttr, escapeHtml, findH2Range } from './bujo-core.js?v=20261231122158';
 
 export const HABIT_EMOJI_PRESETS = ['🙏', '📖', '💪', '📚', '✍️', '🏃', '💧', '🧘', '💊', '🎯'];
 
@@ -569,9 +569,9 @@ export function renderDailyHabitStripHtml({
       badgeHtml = `<span class="e-badge auto-pend" aria-hidden="true">✦</span>`;
     }
 
-    const subHtml = hasSub
-      ? `<span class="e-sub-num ${met ? 'met' : ''}" aria-hidden="true">${stats.doneInWeek}/${tgt}</span>`
-      : '';
+    const shortName = h.name.length > 5 ? h.name.slice(0, 5) : h.name;
+    const lblText = hasSub ? `${stats.doneInWeek}/${tgt}` : shortName;
+    const lblCls = `e-lbl${hasSub && met ? ' met' : ''}`;
 
     const stateTxt = st === 'done'
       ? (isAutoDone ? '완료 · 자동 감지' : '완료')
@@ -587,8 +587,11 @@ export function renderDailyHabitStripHtml({
         `data-habit-ym="${escapeAttr(ym)}" data-habit-day="${day}" ${readonly ? 'disabled' : ''} ` +
         `aria-label="${escapeAttr(aria)}" aria-pressed="${st === 'done' ? 'true' : 'false'}" ` +
         `title="${escapeAttr(title)}">` +
-        `<span class="e-glyph" aria-hidden="true">${escapeHtml(h.emoji)}</span>` +
-        badgeHtml + subHtml +
+        `<span class="e-circle" aria-hidden="true">` +
+          `<span class="e-glyph">${escapeHtml(h.emoji)}</span>` +
+          badgeHtml +
+        `</span>` +
+        `<span class="${lblCls}" aria-hidden="true">${escapeHtml(lblText)}</span>` +
       `</button>`
     );
   }).join('');
@@ -604,7 +607,7 @@ export function renderDailyHabitStripHtml({
       return `<button type="button" class="auto-pill auto-apply-btn" data-habit-apply-auto="1">✦ ${escapeHtml(names)} 감지됨 · 반영</button>`;
     }
     if (detectedDoneNames.length > 0) {
-      return `<span class="auto-pill">✦ ${escapeHtml(detectedDoneNames.join(' · '))} 자동 감지</span><span class="hide-sm">탭: 완료 · 길게/우클릭: 면제(~)</span>`;
+      return `<span class="auto-caption">✦ ${escapeHtml(detectedDoneNames.join(' · '))} 자동 체크됨</span><span class="hide-sm">· 길게/우클릭: 면제(~)</span>`;
     }
     return `<span class="hide-sm">탭: 완료 · 길게/우클릭: 면제(~)</span>`;
   })();
