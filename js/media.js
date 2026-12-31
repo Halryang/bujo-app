@@ -10,7 +10,8 @@ export function isDirectImageUrl(url) {
   try {
     const u = new URL(url);
     return /\.(png|jpe?g|webp|gif|avif)$/i.test(u.pathname);
-  } catch {
+  } catch (err) {
+    console.debug('[media] isDirectImageUrl parse failed:', err);
     return false;
   }
 }
@@ -46,7 +47,8 @@ export async function compressImage(fileOrBlob, { maxWidth = 1400, quality = 0.8
         bitmap = await createImageBitmap(fileOrBlob);
         width = bitmap.width;
         height = bitmap.height;
-      } catch {
+      } catch (err) {
+        console.debug('[media] createImageBitmap fallback to Image():', err);
         bitmap = null;
       }
     }
@@ -85,10 +87,10 @@ export async function compressImage(fileOrBlob, { maxWidth = 1400, quality = 0.8
     return { base64, dataUrl, ext, width: outW, height: outH, size: approxBytes };
   } finally {
     if (bitmap && typeof bitmap.close === 'function') {
-      try { bitmap.close(); } catch {}
+      try { bitmap.close(); } catch (err) { console.debug('[media] bitmap.close failed:', err); }
     }
     if (objUrl) {
-      try { URL.revokeObjectURL(objUrl); } catch {}
+      try { URL.revokeObjectURL(objUrl); } catch (err) { console.debug('[media] revokeObjectURL failed:', err); }
     }
   }
 }
@@ -110,7 +112,8 @@ export async function resolveSmartLink(rawUrl, storage) {
     const u = new URL(url);
     const label = u.hostname.replace(/^www\./, '');
     return { url, title: label, type: 'link', markdown: `[${label}](${url})` };
-  } catch {
+  } catch (err) {
+    console.debug('[media] resolveSmartLink URL parse failed:', err);
     return { url, title: url, type: 'link', markdown: url };
   }
 }

@@ -1,7 +1,7 @@
 // Single source of truth for Bullet Journal parsing, formatting, templates,
 // context tagging, migration logic, and vault search.
 
-import { carryHabitsForNewMonth } from './habits.js?v=20261231122158';
+import { carryHabitsForNewMonth } from './habits.js';
 
 export const CONTEXT_DEFS = [
   { key: '직장', label: '@직장', title: '직장', desc: '사무실 · 업무', cls: 'ctx-work', dot: 'var(--bw-accent)' },
@@ -12,12 +12,19 @@ export const CONTEXT_DEFS = [
 
 export const CONTEXT_MAP = Object.assign(Object.create(null), Object.fromEntries(CONTEXT_DEFS.map(c => [c.key, c])));
 
+export const DEFAULT_WEEK_STARTS_ON = 0; // 0 = Sunday (matches Sunday-start Habit Tracker), 1 = Monday
+
 export function escapeHtml(s) {
   return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
 export function escapeAttr(s) {
-  return String(s || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return String(s || '')
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
 }
 
 export function fmtDate(d) {
@@ -51,7 +58,7 @@ export function parseRepeatTag(text) {
   return m ? m[1] : '';
 }
 
-export function detectNaturalDate(text, baseToday) {
+export function detectNaturalDate(text, baseToday, { weekStartsOn = DEFAULT_WEEK_STARTS_ON } = {}) {
   const s = String(text || '').trim();
   if (!s || !/^\d{4}-\d{2}-\d{2}$/.test(String(baseToday || ''))) return null;
   if (/(?:^|\s)내일(?:\s|$|[,.!?])/.test(s)) return { date: addDaysStr(baseToday, 1), label: '내일' };
@@ -67,13 +74,14 @@ export function detectNaturalDate(text, baseToday) {
   const wkMap = { '일': 0, '월': 1, '화': 2, '수': 3, '목': 4, '금': 5, '토': 6 };
   const wkMatch = s.match(/(이번\s*주|다음\s*주)\s*([월화수목금토일])(?:요일)?/);
   if (wkMatch) {
+    const startDow = ((Number(weekStartsOn) || 0) % 7 + 7) % 7;
     const [y, m, d] = baseToday.split('-').map(Number);
     const curDow = new Date(y, m - 1, d).getDay();
-    const curMon = (curDow + 6) % 7;       // Mon=0 .. Sun=6
-    const targetMon = (wkMap[wkMatch[2]] + 6) % 7;
+    const curIdx = (curDow - startDow + 7) % 7;
+    const targetIdx = (wkMap[wkMatch[2]] - startDow + 7) % 7;
     let diff = wkMatch[1].startsWith('다음')
-      ? (7 - curMon) + targetMon
-      : targetMon - curMon;
+      ? (7 - curIdx) + targetIdx
+      : targetIdx - curIdx;
     if (diff < 0) diff += 7;
     return { date: addDaysStr(baseToday, diff), label: wkMatch[0] };
   }

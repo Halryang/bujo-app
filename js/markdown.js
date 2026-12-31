@@ -1,6 +1,6 @@
 // XSS-safe Markdown, BuJo inline/block rendering, YAML frontmatter, and Callout UI builders.
 
-import { CONTEXT_DEFS, CONTEXT_MAP, escapeAttr, escapeHtml, resolveRelativePath } from './bujo-core.js?v=20261231122158';
+import { CONTEXT_DEFS, CONTEXT_MAP, escapeAttr, escapeHtml, resolveRelativePath } from './bujo-core.js';
 
 export function formatAtLabelHtml(name, cls = '') {
   const toneCls = cls ? ` ctx-tone ${cls}` : '';

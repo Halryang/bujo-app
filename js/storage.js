@@ -1,12 +1,23 @@
-// Unified Storage Adapter: Local Node/PS Server vs GitHub REST API (PWA).
-// Handles incremental caching, optimistic conflict detection, asset uploads, and async sync.
+// Unified Storage Adapter: Local Node.js Server vs GitHub REST API (PWA).
+// Handles IndexedDB vault caching, offline write queue (Outbox), optimistic conflict detection,
+// asset uploads, opt-outable external link previews, and async sync.
 
-import { computeFileMeta, todayStr } from './bujo-core.js?v=20261231122158';
+import { computeFileMeta, todayStr } from './bujo-core.js';
+import { IdbVaultStore } from './idb-store.js';
 
-const IS_LOCAL_SERVER = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname) && !location.search.includes('mode=github');
+const _loc = typeof location !== 'undefined' ? location : { hostname: 'localhost', search: '' };
+const IS_LOCAL_SERVER = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(_loc.hostname) && !_loc.search.includes('mode=github');
 export const IS_GITHUB_MODE = !IS_LOCAL_SERVER;
 
-const MAX_LOCALSTORAGE_BYTES = 1_500_000; // 1.5MB cap to avoid QuotaExceededError
+function getDefaultStorageBag() {
+  if (typeof localStorage !== 'undefined') return localStorage;
+  const mem = new Map();
+  return {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => mem.set(k, String(v)),
+    removeItem: (k) => mem.delete(k)
+  };
+}
 
 function utf8ToBase64(str) {
   const bytes = new TextEncoder().encode(str);
@@ -43,100 +54,189 @@ function formatTimeNow() {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
 }
 
+function isNetworkFailure(err) {
+  if (!err) return false;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
+  if (err.status) return false; // Explicit HTTP error (401/403/409/422) is NOT an offline network failure
+  const name = String(err.name || '');
+  const msg = String(err.message || '');
+  return name === 'TypeError' || name === 'AbortError' || /network|failed to fetch|load failed|offline|ECONN/i.test(msg);
+}
+
 export class BuJoStorage {
-  constructor({ onNeedAuth } = {}) {
-    this.mode = IS_GITHUB_MODE ? 'github' : 'local';
+  constructor({ onNeedAuth, onOutboxChange, modeOverride, fetchImpl, idbStore, storageBag, isOnlineFn } = {}) {
+    this.isGithubMode = modeOverride ? modeOverride === 'github' : IS_GITHUB_MODE;
+    this.mode = this.isGithubMode ? 'github' : 'local';
     this.onNeedAuth = onNeedAuth || (() => {});
+    this.onOutboxChange = onOutboxChange || (() => {});
+    this._fetch = fetchImpl || ((...args) => fetch(...args));
+    this._ls = storageBag || getDefaultStorageBag();
+    this._isOnline = isOnlineFn || (() => (typeof navigator === 'undefined' ? true : navigator.onLine !== false));
+    this._idb = idbStore || new IdbVaultStore();
 
     // Shared in-memory vault cache
-    this.filesMap = new Map();    // path -> content string
-    this.versionMap = new Map();  // path -> mtime (local) or blobSha (github)
-    this.metaMap = new Map();     // path -> computeFileMeta(path, content)
-    this.assetShaMap = new Map(); // asset relPath -> blobSha (github)
+    this.filesMap = new Map();      // path -> content string
+    this.versionMap = new Map();    // path -> mtime (local) or blobSha (github)
+    this.metaMap = new Map();       // path -> computeFileMeta(path, content)
+    this.assetShaMap = new Map();   // asset relPath -> blobSha (github)
     this.assetUrlCache = new Map(); // sha -> objectURL (github, LRU max 40)
-    this._writeQueues = new Map(); // per-path Promise serialization queue
+    this._writeQueues = new Map();  // per-path Promise serialization queue
+    this._flushingOutbox = false;
+    this._outboxCount = 0;
+
     this.lastTreeInfo = {
       today: todayStr(),
-      computerName: IS_GITHUB_MODE ? 'Mobile / Web' : 'PC',
+      computerName: this.isGithubMode ? 'Mobile / Web' : 'PC',
       defaultContext: '',
-      lastSync: ''
+      lastSync: '',
+      syncStatus: null
     };
 
-    // GitHub config
+    // GitHub config (zero hardcoded personal repo/context identifiers!)
     this.gh = {
-      repo: localStorage.getItem('bw_gh_repo') || 'Halryang/homepc',
-      branch: localStorage.getItem('bw_gh_branch') || 'main',
-      token: localStorage.getItem('bw_gh_token') || '',
-      defaultContext: localStorage.getItem('bw_gh_defctx') ?? '어디서나',
+      repo: this._ls.getItem('bw_gh_repo') || '',
+      branch: this._ls.getItem('bw_gh_branch') || 'main',
+      token: this._ls.getItem('bw_gh_token') || '',
+      defaultContext: this._ls.getItem('bw_gh_defctx') ?? '',
+      commitEmail: this._ls.getItem('bw_gh_email') || '',
       lastHeadSha: '',
       blobCache: new Map() // blobSha -> utf8 text
     };
 
-    if (IS_GITHUB_MODE) {
-      this._loadBlobCache();
+    // External preview opt-out setting (defaults to enabled unless user turns off)
+    this.externalPreviewEnabled = this._ls.getItem('bw_ext_preview') !== '0';
+
+    this._cacheReadyPromise = this._hydrateFromIdb();
+  }
+
+  async waitForCacheReady() {
+    if (this._cacheReadyPromise) await this._cacheReadyPromise;
+  }
+
+  async _hydrateFromIdb() {
+    try {
+      await this._idb.init();
+      // One-time migration from legacy localStorage blob cache (eliminates 1.5MB cap)
+      const legacyRaw = this._ls.getItem('bw_gh_blobs_v2') || this._ls.getItem('bw_gh_blobs_v1');
+      if (legacyRaw) {
+        try {
+          const parsed = JSON.parse(legacyRaw);
+          const entries = Object.entries(parsed || {});
+          if (entries.length) {
+            await this._idb.putBlobs(entries);
+          }
+          this._ls.removeItem('bw_gh_blobs_v2');
+          this._ls.removeItem('bw_gh_blobs_v1');
+        } catch (migErr) {
+          console.warn('[storage] legacy blob cache migration failed:', migErr);
+        }
+      }
+
+      if (this.isGithubMode) {
+        const blobs = await this._idb.getAllBlobs();
+        for (const [sha, text] of blobs.entries()) {
+          this.gh.blobCache.set(sha, text);
+        }
+        const cachedFiles = await this._idb.getAllFiles();
+        for (const rec of cachedFiles) {
+          if (rec && rec.path && !this.filesMap.has(rec.path)) {
+            this._updateLocalCache(rec.path, rec.content, rec.version);
+          }
+        }
+      }
+
+      // Overlay any pending outbox edits so offline changes are never lost across reloads
+      const pending = await this._idb.getOutbox();
+      this._outboxCount = pending.length;
+      for (const item of pending) {
+        if (item && item.path) {
+          this._updateLocalCache(item.path, item.content, item.expectedVersion);
+        }
+      }
+      this.onOutboxChange(this._outboxCount);
+    } catch (err) {
+      console.warn('[storage] IndexedDB hydration failed:', err);
+    }
+  }
+
+  setExternalPreviewEnabled(enabled) {
+    this.externalPreviewEnabled = Boolean(enabled);
+    try {
+      this._ls.setItem('bw_ext_preview', this.externalPreviewEnabled ? '1' : '0');
+    } catch (err) {
+      console.debug('[storage] persist ext_preview failed:', err);
     }
   }
 
   isConfigured() {
-    return !IS_GITHUB_MODE || Boolean(this.gh.token);
+    return !this.isGithubMode || Boolean(this.gh.repo && this.gh.token);
   }
 
-  saveGhConfig({ repo, branch, token, defaultContext }) {
-    this.gh.repo = repo;
-    this.gh.branch = branch || 'main';
-    this.gh.token = token;
-    this.gh.defaultContext = defaultContext || '';
-    localStorage.setItem('bw_gh_repo', this.gh.repo);
-    localStorage.setItem('bw_gh_branch', this.gh.branch);
-    localStorage.setItem('bw_gh_token', this.gh.token);
-    localStorage.setItem('bw_gh_defctx', this.gh.defaultContext);
+  getPendingOutboxCount() {
+    return this._outboxCount;
+  }
+
+  saveGhConfig({ repo, branch, token, defaultContext, commitEmail }) {
+    this.gh.repo = String(repo || '').trim();
+    this.gh.branch = String(branch || 'main').trim() || 'main';
+    this.gh.token = String(token || '').trim();
+    this.gh.defaultContext = String(defaultContext || '').trim();
+    if (commitEmail !== undefined) {
+      this.gh.commitEmail = String(commitEmail || '').trim();
+      this._ls.setItem('bw_gh_email', this.gh.commitEmail);
+    }
+    this._ls.setItem('bw_gh_repo', this.gh.repo);
+    this._ls.setItem('bw_gh_branch', this.gh.branch);
+    this._ls.setItem('bw_gh_token', this.gh.token);
+    this._ls.setItem('bw_gh_defctx', this.gh.defaultContext);
   }
 
   clearAssetUrls() {
     for (const url of this.assetUrlCache.values()) {
-      try { URL.revokeObjectURL(url); } catch {}
+      try { URL.revokeObjectURL(url); } catch (err) { console.debug('[storage] revokeObjectURL:', err); }
     }
     this.assetUrlCache.clear();
     this.assetShaMap.clear();
   }
 
   clearGhConfig() {
-    localStorage.removeItem('bw_gh_token');
-    localStorage.removeItem('bw_gh_blobs_v2');
-    localStorage.removeItem('bw_gh_blobs_v1');
+    this._ls.removeItem('bw_gh_token');
+    this._ls.removeItem('bw_gh_repo');
+    this._ls.removeItem('bw_gh_defctx');
+    this._ls.removeItem('bw_gh_email');
+    this._ls.removeItem('bw_gh_blobs_v2');
+    this._ls.removeItem('bw_gh_blobs_v1');
     this.gh.token = '';
+    this.gh.repo = '';
+    this.gh.defaultContext = '';
+    this.gh.commitEmail = '';
     this.gh.lastHeadSha = '';
     this.gh.blobCache.clear();
     this.clearAssetUrls();
     this.filesMap.clear();
     this.versionMap.clear();
     this.metaMap.clear();
+    this._outboxCount = 0;
+    this.onOutboxChange(0);
+    this._idb.clearAll().catch((err) => console.warn('[storage] clearAll IDB failed:', err));
   }
 
-  _loadBlobCache() {
-    try {
-      const raw = localStorage.getItem('bw_gh_blobs_v2') || localStorage.getItem('bw_gh_blobs_v1');
-      if (raw) {
-        const obj = JSON.parse(raw);
-        for (const [k, v] of Object.entries(obj)) this.gh.blobCache.set(k, v);
-      }
-    } catch {}
+  async clearOutboxItem(relPath) {
+    await this._idb.removeOutbox(relPath).catch((err) => console.debug('[storage] clearOutboxItem:', err));
+    const rem = await this._idb.getOutbox().catch(() => []);
+    this._outboxCount = rem.length;
+    this.onOutboxChange(this._outboxCount);
   }
 
-  _persistBlobCache() {
-    if (!IS_GITHUB_MODE) return;
+  async _persistVaultSnapshot(changedBlobs = [], changedFiles = [], prunedShas = null) {
+    if (!this.isGithubMode) return;
     try {
-      const active = {};
-      let bytes = 0;
-      for (const sha of this.versionMap.values()) {
-        if (!this.gh.blobCache.has(sha)) continue;
-        const txt = this.gh.blobCache.get(sha);
-        if (bytes + txt.length * 2 > MAX_LOCALSTORAGE_BYTES) break;
-        active[sha] = txt;
-        bytes += txt.length * 2;
-      }
-      localStorage.setItem('bw_gh_blobs_v2', JSON.stringify(active));
-    } catch {}
+      if (changedBlobs.length) await this._idb.putBlobs(changedBlobs);
+      if (changedFiles.length) await this._idb.putFiles(changedFiles);
+      if (prunedShas) await this._idb.pruneBlobs(prunedShas);
+    } catch (err) {
+      console.warn('[storage] IndexedDB snapshot persist failed:', err);
+    }
   }
 
   _updateLocalCache(relPath, content, version) {
@@ -146,17 +246,22 @@ export class BuJoStorage {
   }
 
   applyExternalVersion(relPath, content, version) {
-    if (IS_GITHUB_MODE && version) {
+    if (this.isGithubMode && version) {
       this.gh.blobCache.set(version, content);
     }
     this._updateLocalCache(relPath, content, version);
-    if (IS_GITHUB_MODE) this._persistBlobCache();
+    if (this.isGithubMode) {
+      this._persistVaultSnapshot(
+        version ? [[version, content]] : [],
+        [{ path: relPath, content, version }]
+      );
+    }
   }
 
   _enqueueWrite(relPath, taskFn) {
     const key = String(relPath || '__global__');
     const prev = this._writeQueues.get(key) || Promise.resolve();
-    const next = prev.catch(() => {}).then(taskFn);
+    const next = prev.catch((err) => { console.debug('[storage] previous queued write rejected:', err); }).then(taskFn);
     this._writeQueues.set(key, next);
     next.finally(() => {
       if (this._writeQueues.get(key) === next) {
@@ -170,12 +275,14 @@ export class BuJoStorage {
     this.filesMap.delete(relPath);
     this.versionMap.delete(relPath);
     this.metaMap.delete(relPath);
+    if (this.isGithubMode) {
+      this._idb.deleteFile(relPath).catch((err) => console.debug('[storage] deleteFile IDB:', err));
+    }
   }
 
   async _localFetch(url, opts = {}) {
     const headers = Object.assign({ 'X-BuJo-Client': '1' }, opts.headers || {});
-    const res = await fetch(url, Object.assign({}, opts, { headers, cache: 'no-store' }));
-    return res;
+    return this._fetch(url, Object.assign({}, opts, { headers, cache: 'no-store' }));
   }
 
   async _ghFetch(apiPath, opts = {}) {
@@ -186,7 +293,7 @@ export class BuJoStorage {
     }, fetchOpts.headers || {});
     const token = tokenOverride !== undefined ? tokenOverride : this.gh.token;
     if (token) headers['Authorization'] = `Bearer ${token}`;
-    const res = await fetch(`https://api.github.com${apiPath}`, Object.assign({}, fetchOpts, { headers, cache: 'no-store' }));
+    const res = await this._fetch(`https://api.github.com${apiPath}`, Object.assign({}, fetchOpts, { headers, cache: 'no-store' }));
     if (res.status === 401) {
       const e = new Error('GitHub 토큰이 유효하지 않습니다.');
       e.status = 401;
@@ -194,10 +301,10 @@ export class BuJoStorage {
       throw e;
     }
     if (res.status === 403) {
-      const remaining = res.headers.get('x-ratelimit-remaining');
-      const retryAfter = res.headers.get('retry-after');
+      const remaining = res.headers?.get?.('x-ratelimit-remaining');
+      const retryAfter = res.headers?.get?.('retry-after');
       if (remaining === '0' || retryAfter) {
-        const resetSec = Number(res.headers.get('x-ratelimit-reset') || 0);
+        const resetSec = Number(res.headers?.get?.('x-ratelimit-reset') || 0);
         const waitMin = resetSec ? Math.max(1, Math.ceil((resetSec * 1000 - Date.now()) / 60000)) : null;
         const e = new Error(waitMin
           ? `GitHub API 호출 한도 초과 (${waitMin}분 후 재시도 가능)`
@@ -233,116 +340,170 @@ export class BuJoStorage {
     return sha;
   }
 
+  _buildCommitIdentity() {
+    const email = String(this.gh.commitEmail || '').trim();
+    if (!email || !email.includes('@')) return null;
+    const ownerName = (this.gh.repo || '').split('/')[0] || 'BuJo';
+    return { name: ownerName, email };
+  }
+
   // ============================================================
-  // Tree + Incremental Content Sync
+  // Tree + Incremental Content Sync (Offline-Resilient)
   // ============================================================
   async refreshVault({ forceRemoteTree = false } = {}) {
-    if (IS_GITHUB_MODE) {
-      if (!this.gh.token) {
+    await this.waitForCacheReady();
+
+    if (this.isGithubMode) {
+      if (!this.gh.repo || !this.gh.token) {
         this.onNeedAuth(true);
         return { ok: false, needAuth: true };
       }
+
+      if (!this._isOnline()) {
+        if (this.filesMap.size > 0) {
+          this.lastTreeInfo = {
+            today: todayStr(),
+            computerName: 'Mobile / Web',
+            defaultContext: this.gh.defaultContext || '',
+            lastSync: `오프라인 캐시 (${this._outboxCount ? `대기 ${this._outboxCount}건` : '읽기/쓰기 가능'})`,
+            syncStatus: null
+          };
+          return { ok: true, offline: true, ...this.lastTreeInfo, changedCount: 0 };
+        }
+        return { ok: false, offline: true, error: '오프라인 상태이며 로컬 캐시가 없습니다.' };
+      }
+
       let headSha = this.gh.lastHeadSha;
       let fetchedHeadSha = '';
-      if (forceRemoteTree || !headSha || this.versionMap.size === 0) {
-        fetchedHeadSha = await this.ghGetHeadSha();
-        if (fetchedHeadSha) headSha = fetchedHeadSha;
-      }
-      const ref = headSha || encodeURIComponent(this.gh.branch);
-      const res = await this._ghFetch(`/repos/${this.gh.repo}/git/trees/${ref}?recursive=1`);
-      if (!res.ok) throw new Error(`저장소 조회 실패 (${res.status})`);
-      const data = await res.json();
-      const isTruncated = Boolean(data.truncated);
-
-      const seenMd = new Set();
-      const toFetch = [];
-      if (!isTruncated) this.assetShaMap.clear();
-
-      for (const item of (data.tree || [])) {
-        if (item.type !== 'blob' || !/^(bujo|weekly)\//.test(item.path)) continue;
-        if (item.path.endsWith('.md')) {
-          seenMd.add(item.path);
-          const prevSha = this.versionMap.get(item.path);
-          if (prevSha === item.sha && this.filesMap.has(item.path)) continue;
-          if (this.gh.blobCache.has(item.sha)) {
-            this._updateLocalCache(item.path, this.gh.blobCache.get(item.sha), item.sha);
-          } else {
-            toFetch.push({ path: item.path, sha: item.sha });
-          }
-        } else {
-          this.assetShaMap.set(item.path, item.sha);
+      try {
+        if (forceRemoteTree || !headSha || this.versionMap.size === 0) {
+          fetchedHeadSha = await this.ghGetHeadSha();
+          if (fetchedHeadSha) headSha = fetchedHeadSha;
         }
-      }
+        const ref = headSha || encodeURIComponent(this.gh.branch);
+        const res = await this._ghFetch(`/repos/${this.gh.repo}/git/trees/${ref}?recursive=1`);
+        if (!res.ok) throw new Error(`저장소 조회 실패 (${res.status})`);
+        const data = await res.json();
+        const isTruncated = Boolean(data.truncated);
 
-      // Guard against GitHub truncated tree: skip pruning so cached notes aren't wiped!
-      if (!isTruncated) {
-        for (const existing of Array.from(this.filesMap.keys())) {
-          if (!seenMd.has(existing)) this._removeFromLocalCache(existing);
-        }
-      }
+        const pendingPaths = new Set((await this._idb.getOutbox()).map((x) => x.path));
+        const seenMd = new Set();
+        const toFetch = [];
+        const updatedFilesForIdb = [];
+        const updatedBlobsForIdb = [];
+        if (!isTruncated) this.assetShaMap.clear();
 
-      // Batch fetch missing/changed blobs with concurrency limit & error tracking
-      let idx = 0;
-      let failedBlobs = 0;
-      let rateLimitError = null;
-      const worker = async () => {
-        while (idx < toFetch.length && !rateLimitError) {
-          const item = toFetch[idx++];
-          try {
-            const r = await this._ghFetch(`/repos/${this.gh.repo}/git/blobs/${item.sha}`);
-            if (r.ok) {
-              const b = await r.json();
-              const text = base64ToUtf8(b.content || '');
-              this.gh.blobCache.set(item.sha, text);
-              this._updateLocalCache(item.path, text, item.sha);
+        for (const item of (data.tree || [])) {
+          if (item.type !== 'blob' || !/^(bujo|weekly)\//.test(item.path)) continue;
+          if (item.path.endsWith('.md')) {
+            seenMd.add(item.path);
+            // Keep locally queued offline edits intact until outbox flushes
+            if (pendingPaths.has(item.path)) continue;
+            const prevSha = this.versionMap.get(item.path);
+            if (prevSha === item.sha && this.filesMap.has(item.path)) continue;
+            if (this.gh.blobCache.has(item.sha)) {
+              const txt = this.gh.blobCache.get(item.sha);
+              this._updateLocalCache(item.path, txt, item.sha);
+              updatedFilesForIdb.push({ path: item.path, content: txt, version: item.sha });
             } else {
-              failedBlobs++;
+              toFetch.push({ path: item.path, sha: item.sha });
             }
-          } catch (err) {
-            failedBlobs++;
-            if (err && err.rateLimited) {
-              rateLimitError = err;
-              break;
+          } else {
+            this.assetShaMap.set(item.path, item.sha);
+          }
+        }
+
+        if (!isTruncated) {
+          for (const existing of Array.from(this.filesMap.keys())) {
+            if (!seenMd.has(existing) && !pendingPaths.has(existing)) {
+              this._removeFromLocalCache(existing);
             }
           }
         }
-      };
-      if (toFetch.length) {
-        await Promise.all(Array.from({ length: Math.min(8, toFetch.length) }, worker));
-        this._persistBlobCache();
-      }
-      if (rateLimitError) throw rateLimitError;
 
-      // Only advance lastHeadSha AFTER tree & blob sync completed cleanly
-      if (fetchedHeadSha && failedBlobs === 0 && !isTruncated) {
-        this.gh.lastHeadSha = fetchedHeadSha;
-      }
+        // Batch fetch missing/changed blobs with concurrency limit & error tracking
+        let idx = 0;
+        let failedBlobs = 0;
+        let rateLimitError = null;
+        const worker = async () => {
+          while (idx < toFetch.length && !rateLimitError) {
+            const item = toFetch[idx++];
+            try {
+              const r = await this._ghFetch(`/repos/${this.gh.repo}/git/blobs/${item.sha}`);
+              if (r.ok) {
+                const b = await r.json();
+                const text = base64ToUtf8(b.content || '');
+                this.gh.blobCache.set(item.sha, text);
+                this._updateLocalCache(item.path, text, item.sha);
+                updatedBlobsForIdb.push([item.sha, text]);
+                updatedFilesForIdb.push({ path: item.path, content: text, version: item.sha });
+              } else {
+                failedBlobs++;
+              }
+            } catch (err) {
+              failedBlobs++;
+              if (err && err.rateLimited) {
+                rateLimitError = err;
+                break;
+              }
+            }
+          }
+        };
+        if (toFetch.length) {
+          await Promise.all(Array.from({ length: Math.min(8, toFetch.length) }, worker));
+        }
 
-      const now = new Date();
-      this.lastTreeInfo = {
-        today: todayStr(),
-        computerName: 'Mobile / Web',
-        defaultContext: this.gh.defaultContext || '',
-        lastSync: `GitHub ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`
-      };
-      return { ok: true, ...this.lastTreeInfo, changedCount: toFetch.length - failedBlobs, truncated: isTruncated, failedBlobs };
+        if (updatedBlobsForIdb.length || updatedFilesForIdb.length) {
+          const activeShas = !isTruncated && failedBlobs === 0 ? new Set(this.versionMap.values()) : null;
+          await this._persistVaultSnapshot(updatedBlobsForIdb, updatedFilesForIdb, activeShas);
+        }
+        if (rateLimitError) throw rateLimitError;
+
+        if (fetchedHeadSha && failedBlobs === 0 && !isTruncated) {
+          this.gh.lastHeadSha = fetchedHeadSha;
+        }
+
+        const now = new Date();
+        this.lastTreeInfo = {
+          today: todayStr(),
+          computerName: 'Mobile / Web',
+          defaultContext: this.gh.defaultContext || '',
+          lastSync: `GitHub ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`,
+          syncStatus: null
+        };
+        return { ok: true, ...this.lastTreeInfo, changedCount: toFetch.length - failedBlobs, truncated: isTruncated, failedBlobs };
+      } catch (err) {
+        if (isNetworkFailure(err) && this.filesMap.size > 0) {
+          this.lastTreeInfo = {
+            today: todayStr(),
+            computerName: 'Mobile / Web',
+            defaultContext: this.gh.defaultContext || '',
+            lastSync: `오프라인 캐시 (${this._outboxCount ? `대기 ${this._outboxCount}건` : '연결 대기'})`,
+            syncStatus: null
+          };
+          return { ok: true, offline: true, ...this.lastTreeInfo, changedCount: 0 };
+        }
+        throw err;
+      }
     }
 
-    // Local Node/PS Server mode
+    // Local Node.js Server mode
     const res = await this._localFetch('/api/tree');
     const data = await res.json();
     if (!data || !data.ok) return { ok: false, error: data?.error || '로컬 서버 응답 오류' };
 
+    const pendingPaths = new Set((await this._idb.getOutbox()).map((x) => x.path));
     const seen = new Set();
     const needRead = [];
     for (const f of (data.files || [])) {
       seen.add(f.path);
+      if (pendingPaths.has(f.path)) continue;
       if (this.versionMap.get(f.path) !== f.mtime || !this.filesMap.has(f.path)) {
         needRead.push(f.path);
       }
     }
     for (const existing of Array.from(this.filesMap.keys())) {
-      if (!seen.has(existing)) this._removeFromLocalCache(existing);
+      if (!seen.has(existing) && !pendingPaths.has(existing)) this._removeFromLocalCache(existing);
     }
 
     if (needRead.length) {
@@ -363,12 +524,21 @@ export class BuJoStorage {
       today: data.today || todayStr(),
       computerName: data.computerName || 'PC',
       defaultContext: data.defaultContext || '',
-      lastSync: data.lastSync || ''
+      lastSync: data.lastSync || '',
+      syncStatus: data.syncStatus || null
     };
     return { ok: true, ...this.lastTreeInfo, changedCount: needRead.length };
   }
 
+  async _fetchGhRemoteWithoutCacheMutation(relPath) {
+    const r = await this._ghFetch(`/repos/${this.gh.repo}/contents/${ghEncodePath(relPath)}?ref=${encodeURIComponent(this.gh.branch)}`);
+    if (!r.ok) return { ok: false, status: r.status };
+    const d = await r.json();
+    return { ok: true, path: relPath, content: base64ToUtf8(d.content || ''), version: d.sha || '' };
+  }
+
   async readFile(relPath, { forceRemote = false } = {}) {
+    await this.waitForCacheReady();
     if (!forceRemote && this.filesMap.has(relPath)) {
       return {
         ok: true,
@@ -379,7 +549,7 @@ export class BuJoStorage {
       };
     }
 
-    if (IS_GITHUB_MODE) {
+    if (this.isGithubMode) {
       const r = await this._ghFetch(`/repos/${this.gh.repo}/contents/${ghEncodePath(relPath)}?ref=${encodeURIComponent(this.gh.branch)}`);
       if (!r.ok) return { ok: false, error: '파일을 찾을 수 없습니다.' };
       const d = await r.json();
@@ -387,7 +557,7 @@ export class BuJoStorage {
       if (d.sha) {
         this.gh.blobCache.set(d.sha, content);
         this._updateLocalCache(relPath, content, d.sha);
-        this._persistBlobCache();
+        await this._persistVaultSnapshot([[d.sha, content]], [{ path: relPath, content, version: d.sha }]);
       }
       return { ok: true, path: relPath, content, version: d.sha || '', readonly: relPath.startsWith('weekly/') };
     }
@@ -399,13 +569,39 @@ export class BuJoStorage {
     return { ok: true, path: d.path, content: d.content, version: d.mtime, readonly: Boolean(d.readonly) };
   }
 
+  async _queueOfflineWrite(relPath, content, { commitMsg = '', expectedVersion = null } = {}) {
+    const baseVer = expectedVersion ?? this.versionMap.get(relPath) ?? null;
+    await this._idb.enqueueOutbox({ path: relPath, content, commitMsg, expectedVersion: baseVer });
+    this._updateLocalCache(relPath, content, baseVer);
+    if (this.isGithubMode) {
+      await this._persistVaultSnapshot([], [{ path: relPath, content, version: baseVer }]);
+    }
+    const allPending = await this._idb.getOutbox();
+    this._outboxCount = allPending.length;
+    this.onOutboxChange(this._outboxCount);
+    return {
+      ok: true,
+      queued: true,
+      pendingCount: this._outboxCount,
+      path: relPath,
+      version: baseVer,
+      savedAt: formatTimeNow()
+    };
+  }
+
   async writeFile(relPath, content, opts = {}) {
+    await this.waitForCacheReady();
     return this._enqueueWrite(relPath, () => this._writeFileDirect(relPath, content, opts));
   }
 
-  async _writeFileDirect(relPath, content, { commitMsg = '', expectedVersion = null, forceOverwrite = false, keepalive = false } = {}) {
+  async _writeFileDirect(relPath, content, { commitMsg = '', expectedVersion = null, forceOverwrite = false, keepalive = false, fromOutbox = false } = {}) {
     const strContent = String(content ?? '');
-    if (IS_GITHUB_MODE) {
+    if (this.isGithubMode) {
+      if (!this._isOnline()) {
+        if (fromOutbox) return { ok: false, offline: true, error: '오프라인 상태' };
+        return this._queueOfflineWrite(relPath, strContent, { commitMsg, expectedVersion });
+      }
+
       let knownSha = forceOverwrite ? '' : (expectedVersion || this.versionMap.get(relPath) || '');
       if (forceOverwrite) {
         const latest = await this.readFile(relPath, { forceRemote: true }).catch(() => null);
@@ -418,6 +614,11 @@ export class BuJoStorage {
         branch: this.gh.branch
       };
       if (knownSha) body.sha = knownSha;
+      const identity = this._buildCommitIdentity();
+      if (identity) {
+        body.committer = identity;
+        body.author = identity;
+      }
       const bodyStr = JSON.stringify(body);
       const useKeepalive = keepalive && bodyStr.length < 60000;
 
@@ -430,15 +631,25 @@ export class BuJoStorage {
           keepalive: useKeepalive
         });
       } catch (err) {
-        return { ok: false, rateLimited: Boolean(err?.rateLimited), error: err?.message || 'GitHub 저장 요청 실패' };
+        if (isNetworkFailure(err)) {
+          if (fromOutbox) return { ok: false, offline: true, error: err?.message || '네트워크 오프라인' };
+          return this._queueOfflineWrite(relPath, strContent, { commitMsg, expectedVersion });
+        }
+        return { ok: false, status: err?.status, rateLimited: Boolean(err?.rateLimited), error: err?.message || 'GitHub 저장 요청 실패' };
       }
 
-      // Safe conflict handling: DO NOT silently overwrite remote changes!
+      // Safe conflict handling: fetch remote WITHOUT mutating local cache/IDB,
+      // and distinguish genuine SHA conflicts from 422 validation errors (e.g. bad email).
       if (res.status === 409 || res.status === 422) {
-        const latest = await this.readFile(relPath, { forceRemote: true }).catch(() => null);
+        const errText = await res.text().catch(() => '');
+        const latest = await this._fetchGhRemoteWithoutCacheMutation(relPath).catch(() => null);
         if (latest && latest.ok) {
-          // If it's a brand-new file collision or content actually differs, surface conflict
+          // If 422 occurred while our SHA still matches remote, it's a validation error (not a conflict)
+          if (res.status === 422 && knownSha && latest.version === knownSha) {
+            return { ok: false, status: 422, error: `GitHub 검증 오류 (422) ${errText.slice(0, 120)}` };
+          }
           if (latest.content === strContent) {
+            this.applyExternalVersion(relPath, latest.content, latest.version);
             return { ok: true, path: relPath, version: latest.version, savedAt: formatTimeNow() };
           }
           return {
@@ -450,11 +661,12 @@ export class BuJoStorage {
             error: '다른 기기에서 이 문서가 먼저 수정되었습니다.'
           };
         }
+        return { ok: false, status: res.status, error: `GitHub 저장 실패 (${res.status}) ${errText.slice(0, 120)}` };
       }
 
       if (!res.ok) {
         const txt = await res.text().catch(() => '');
-        return { ok: false, error: `GitHub 저장 실패 (${res.status}) ${txt.slice(0, 100)}` };
+        return { ok: false, status: res.status, error: `GitHub 저장 실패 (${res.status}) ${txt.slice(0, 100)}` };
       }
 
       const saved = await res.json();
@@ -463,9 +675,13 @@ export class BuJoStorage {
       if (newSha) {
         this.gh.blobCache.set(newSha, strContent);
         this._updateLocalCache(relPath, strContent, newSha);
-        this._persistBlobCache();
+        await this._persistVaultSnapshot([[newSha, strContent]], [{ path: relPath, content: strContent, version: newSha }]);
       } else {
         this._updateLocalCache(relPath, strContent, null);
+      }
+      // If a direct online write succeeded for a path that was also in outbox, clear it
+      if (!fromOutbox && this._outboxCount > 0) {
+        await this.clearOutboxItem(relPath);
       }
       const now = new Date();
       this.lastTreeInfo.lastSync = `GitHub ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
@@ -477,12 +693,20 @@ export class BuJoStorage {
     const payload = { path: relPath, content: strContent };
     if (resolvedExpected) payload.expectedMtime = resolvedExpected;
     const payloadStr = JSON.stringify(payload);
-    const res = await this._localFetch('/api/file', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: payloadStr,
-      keepalive: keepalive && payloadStr.length < 60000
-    });
+    let res;
+    try {
+      res = await this._localFetch('/api/file', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: payloadStr,
+        keepalive: keepalive && payloadStr.length < 60000
+      });
+    } catch (err) {
+      if (isNetworkFailure(err) && !fromOutbox) {
+        return this._queueOfflineWrite(relPath, strContent, { commitMsg, expectedVersion: resolvedExpected });
+      }
+      return { ok: false, error: err?.message || '로컬 서버 연결 실패' };
+    }
     const d = await res.json();
     if (res.status === 409 && d.conflict) {
       return {
@@ -496,7 +720,69 @@ export class BuJoStorage {
     }
     if (!d || !d.ok) return { ok: false, error: d?.error || '저장 실패' };
     this._updateLocalCache(d.path, strContent, d.mtime);
+    if (!fromOutbox && this._outboxCount > 0) {
+      await this.clearOutboxItem(relPath);
+    }
     return { ok: true, path: d.path, version: d.mtime, savedAt: d.savedAt || formatTimeNow() };
+  }
+
+  /**
+   * Replays queued offline writes sequentially.
+   * Stops immediately on network loss, rate-limit, or auth error.
+   * Conflicted items STAY in outbox until user explicitly chooses Reload or Overwrite!
+   */
+  async flushOutbox({ onConflict } = {}) {
+    await this.waitForCacheReady();
+    if (this._flushingOutbox || !this._isOnline()) {
+      return { flushed: 0, remaining: this._outboxCount, conflicts: [], flushedPaths: [] };
+    }
+    const queue = await this._idb.getOutbox();
+    if (!queue.length) {
+      this._outboxCount = 0;
+      this.onOutboxChange(0);
+      return { flushed: 0, remaining: 0, conflicts: [], flushedPaths: [] };
+    }
+
+    this._flushingOutbox = true;
+    let flushed = 0;
+    const flushedPaths = [];
+    const conflicts = [];
+    try {
+      for (const item of queue) {
+        if (!this._isOnline()) break;
+        const r = await this._enqueueWrite(item.path, () => this._writeFileDirect(item.path, item.content, {
+          commitMsg: item.commitMsg,
+          expectedVersion: item.expectedVersion,
+          fromOutbox: true
+        }));
+        if (r && r.ok) {
+          await this._idb.removeOutbox(item.path);
+          flushed++;
+          flushedPaths.push(item.path);
+        } else if (r && r.conflict) {
+          // Keep item in outbox so reloading/dismissing the modal NEVER loses offline edits!
+          await this._idb.updateOutboxError(item.path, r.error || '동기화 충돌');
+          const conflictInfo = {
+            path: item.path,
+            localContent: item.content,
+            latestContent: r.latestContent,
+            latestVersion: r.latestVersion,
+            fromOutbox: true
+          };
+          conflicts.push(conflictInfo);
+          if (typeof onConflict === 'function') onConflict(conflictInfo);
+        } else {
+          await this._idb.updateOutboxError(item.path, r?.error || '재전송 실패');
+          if (r?.offline || r?.rateLimited || r?.status === 401 || r?.status === 403) break;
+        }
+      }
+    } finally {
+      const remaining = (await this._idb.getOutbox().catch(() => [])).length;
+      this._outboxCount = remaining;
+      this._flushingOutbox = false;
+      this.onOutboxChange(this._outboxCount);
+    }
+    return { flushed, remaining: this._outboxCount, conflicts, flushedPaths };
   }
 
   async deleteInboxFile(relPath) {
@@ -504,25 +790,32 @@ export class BuJoStorage {
       return { ok: false, error: '인박스 파일만 삭제할 수 있습니다.' };
     }
     return this._enqueueWrite(relPath, async () => {
-      if (IS_GITHUB_MODE) {
+      if (this.isGithubMode) {
         let sha = this.versionMap.get(relPath);
         if (!sha) {
           const latest = await this.readFile(relPath, { forceRemote: true }).catch(() => null);
           sha = latest?.version || '';
         }
         if (!sha) return { ok: false, error: '파일 SHA를 찾을 수 없습니다.' };
+        const delBody = {
+          message: `bujo: archive empty inbox ${relPath.split('/').pop()}`,
+          sha,
+          branch: this.gh.branch
+        };
+        const identity = this._buildCommitIdentity();
+        if (identity) {
+          delBody.committer = identity;
+          delBody.author = identity;
+        }
         const res = await this._ghFetch(`/repos/${this.gh.repo}/contents/${ghEncodePath(relPath)}`, {
           method: 'DELETE',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            message: `bujo: archive empty inbox ${relPath.split('/').pop()}`,
-            sha,
-            branch: this.gh.branch
-          })
+          body: JSON.stringify(delBody)
         });
         if (!res.ok) return { ok: false, error: `삭제 실패 (${res.status})` };
         const d = await res.json().catch(() => null);
         if (d?.commit?.sha) this.gh.lastHeadSha = d.commit.sha;
+        await this._idb.removeOutbox(relPath).catch((err) => console.debug('[storage] removeOutbox on delete:', err));
         this._removeFromLocalCache(relPath);
         return { ok: true, path: relPath };
       }
@@ -542,15 +835,21 @@ export class BuJoStorage {
     const targetDir = dir || `bujo/assets/${todayStr().slice(0, 7)}`;
     const relPath = `${targetDir}/${filename}`;
 
-    if (IS_GITHUB_MODE) {
+    if (this.isGithubMode) {
+      const body = {
+        message: `bujo: attach image ${filename}`,
+        content: base64,
+        branch: this.gh.branch
+      };
+      const identity = this._buildCommitIdentity();
+      if (identity) {
+        body.committer = identity;
+        body.author = identity;
+      }
       const res = await this._ghFetch(`/repos/${this.gh.repo}/contents/${ghEncodePath(relPath)}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          message: `bujo: attach image ${filename}`,
-          content: base64,
-          branch: this.gh.branch
-        })
+        body: JSON.stringify(body)
       });
       if (!res.ok) {
         const txt = await res.text().catch(() => '');
@@ -574,10 +873,9 @@ export class BuJoStorage {
   }
 
   async loadGhAssetBlobUrl(relPath) {
-    if (!IS_GITHUB_MODE || !this.gh.token) return '';
+    if (!this.isGithubMode || !this.gh.token) return '';
     const ext = (relPath.split('.').pop() || '').toLowerCase();
     const mimeMap = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif', avif: 'image/avif' };
-    // Never create same-origin blob URLs for SVG or unknown types (XSS protection)
     if (!mimeMap[ext]) return '';
 
     let sha = this.assetShaMap.get(relPath);
@@ -607,19 +905,18 @@ export class BuJoStorage {
     if (!b64) return '';
     const bytes = base64ToBytes(b64);
     const url = URL.createObjectURL(new Blob([bytes], { type: mimeMap[ext] }));
-    // Enforce LRU cap (40) and revoke evicted ObjectURLs to prevent mobile memory leaks
     while (this.assetUrlCache.size >= 40) {
       const oldestKey = this.assetUrlCache.keys().next().value;
       const oldestUrl = this.assetUrlCache.get(oldestKey);
       this.assetUrlCache.delete(oldestKey);
-      try { URL.revokeObjectURL(oldestUrl); } catch {}
+      try { URL.revokeObjectURL(oldestUrl); } catch (err) { console.debug('[storage] revokeObjectURL LRU:', err); }
     }
     this.assetUrlCache.set(sha, url);
     return url;
   }
 
   // ============================================================
-  // Link Preview & Non-blocking Sync
+  // Link Preview (with noembed.com opt-out) & Non-blocking Sync
   // ============================================================
   async _clientSidePreview(rawUrl) {
     const vidM = String(rawUrl || '').match(/(?:youtu\.be\/|youtube\.com\/(?:watch\?(?:.*&)?v=|shorts\/|embed\/|live\/))([A-Za-z0-9_-]{11})/i);
@@ -627,14 +924,18 @@ export class BuJoStorage {
       const vid = vidM[1];
       let title = 'YouTube 영상';
       let author = '';
-      try {
-        const r = await fetch(`https://noembed.com/embed?url=${encodeURIComponent('https://www.youtube.com/watch?v=' + vid)}`);
-        if (r.ok) {
-          const oe = await r.json();
-          if (oe.title) title = oe.title;
-          if (oe.author_name) author = oe.author_name;
+      if (this.externalPreviewEnabled) {
+        try {
+          const r = await this._fetch(`https://noembed.com/embed?url=${encodeURIComponent('https://www.youtube.com/watch?v=' + vid)}`);
+          if (r.ok) {
+            const oe = await r.json();
+            if (oe.title) title = oe.title;
+            if (oe.author_name) author = oe.author_name;
+          }
+        } catch (err) {
+          console.debug('[storage] noembed preview failed:', err);
         }
-      } catch {}
+      }
       return { ok: true, type: 'youtube', url: rawUrl, videoId: vid, title, author, site: 'YouTube', image: `https://i.ytimg.com/vi/${vid}/hqdefault.jpg` };
     }
     try {
@@ -644,52 +945,85 @@ export class BuJoStorage {
       }
       const host = u.hostname.replace(/^www\./, '');
       return { ok: true, type: 'link', url: rawUrl, title: host + (u.pathname.length > 1 ? u.pathname.slice(0, 48) : ''), site: host, description: '', image: '' };
-    } catch {
+    } catch (err) {
+      console.debug('[storage] invalid preview URL:', err);
       return { ok: false };
     }
   }
 
   async getPreview(rawUrl) {
-    if (IS_GITHUB_MODE) return this._clientSidePreview(rawUrl);
+    if (this.isGithubMode) return this._clientSidePreview(rawUrl);
+    if (!this.externalPreviewEnabled) return this._clientSidePreview(rawUrl);
     try {
       const r = await this._localFetch('/api/preview?url=' + encodeURIComponent(rawUrl));
       if (r.ok) {
         const d = await r.json().catch(() => null);
         if (d && d.ok) return d;
       }
-    } catch {}
-    // Seamless fallback if running PowerShell server.ps1 without /api/preview
+    } catch (err) {
+      console.debug('[storage] local /api/preview fallback:', err);
+    }
     return this._clientSidePreview(rawUrl);
   }
 
-  async runSync() {
-    if (IS_GITHUB_MODE) {
+  async runSync({ onConflict } = {}) {
+    await this.waitForCacheReady();
+    if (this.isGithubMode) {
+      const outRes = await this.flushOutbox({ onConflict });
+      if (outRes.conflicts.length > 0) {
+        return {
+          ok: false,
+          hasConflicts: true,
+          conflicts: outRes.conflicts,
+          flushed: outRes.flushed,
+          remaining: outRes.remaining,
+          error: `동기화 충돌 ${outRes.conflicts.length}건 확인 필요`
+        };
+      }
       const res = await this.refreshVault({ forceRemoteTree: true });
-      return { ok: Boolean(res.ok), lastSync: this.lastTreeInfo.lastSync };
+      return {
+        ok: Boolean(res.ok),
+        flushed: outRes.flushed,
+        remaining: outRes.remaining,
+        lastSync: this.lastTreeInfo.lastSync,
+        syncStatus: this.lastTreeInfo.syncStatus
+      };
     }
-    // Non-blocking async trigger + lightweight status polling
+    // Flush any queued local writes first
+    const outRes = await this.flushOutbox({ onConflict });
+    if (outRes.conflicts.length > 0) {
+      return {
+        ok: false,
+        hasConflicts: true,
+        conflicts: outRes.conflicts,
+        flushed: outRes.flushed,
+        remaining: outRes.remaining,
+        error: `동기화 충돌 ${outRes.conflicts.length}건 확인 필요`
+      };
+    }
+
     const startRes = await this._localFetch('/api/sync', { method: 'POST' });
     const startData = await startRes.json();
     if (!startData || !startData.ok) return { ok: false, error: startData?.error || '동기화 시작 실패' };
 
     const deadline = Date.now() + 25000;
     while (Date.now() < deadline) {
-      await new Promise(r => setTimeout(r, 450));
+      await new Promise((r) => setTimeout(r, 450));
       const stRes = await this._localFetch('/api/sync/status');
       const st = await stRes.json();
       if (!st.running) {
-        return { ok: st.exitCode === 0, exitCode: st.exitCode, lastSync: st.lastSync };
+        this.lastTreeInfo.syncStatus = st.syncStatus || null;
+        return { ok: st.exitCode === 0, exitCode: st.exitCode, lastSync: st.lastSync, syncStatus: st.syncStatus || null };
       }
     }
     return { ok: true, running: true, lastSync: '백그라운드 동기화 진행 중' };
   }
 
   async checkRemoteChanged() {
-    if (IS_GITHUB_MODE) {
-      if (!this.gh.token) return false;
+    if (this.isGithubMode) {
+      if (!this.gh.token || !this.gh.repo || !this._isOnline()) return false;
       const headSha = await this.ghGetHeadSha().catch(() => '');
       if (!headSha || (this.gh.lastHeadSha && headSha === this.gh.lastHeadSha)) return false;
-      // Do NOT overwrite this.gh.lastHeadSha here — wait until refreshVault() succeeds!
       return true;
     }
     return true;

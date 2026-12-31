@@ -1,7 +1,7 @@
 // Pure, Node-testable Habit Tracker module (Approach A: stored inside bujo/YYYY-MM.md under "## 이달의 습관").
 // Zero DOM / window globals; all user-supplied text is escaped before HTML output.
 
-import { escapeAttr, escapeHtml, findH2Range } from './bujo-core.js?v=20261231122158';
+import { escapeAttr, escapeHtml, findH2Range } from './bujo-core.js';
 
 export const HABIT_EMOJI_PRESETS = ['🙏', '📖', '💪', '📚', '✍️', '🏃', '💧', '🧘', '💊', '🎯'];
 
