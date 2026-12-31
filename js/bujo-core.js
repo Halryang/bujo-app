@@ -38,6 +38,64 @@ export function addDaysStr(baseStr, days) {
   return fmtDate(dt);
 }
 
+export function addMonthsStr(baseStr, months) {
+  const [y, m, d] = baseStr.split('-').map(Number);
+  const targetMonth = new Date(y, m - 1 + months, 1);
+  const lastDay = new Date(targetMonth.getFullYear(), targetMonth.getMonth() + 1, 0).getDate();
+  const clampedDay = Math.min(d, lastDay);
+  return fmtDate(new Date(targetMonth.getFullYear(), targetMonth.getMonth(), clampedDay));
+}
+
+export function parseRepeatTag(text) {
+  const m = String(text || '').match(/#(매일|매주|격주|매달|매년)(?=\s|$)/);
+  return m ? m[1] : '';
+}
+
+export function detectNaturalDate(text, baseToday) {
+  const s = String(text || '').trim();
+  if (!s || !/^\d{4}-\d{2}-\d{2}$/.test(String(baseToday || ''))) return null;
+  if (/(?:^|\s)내일(?:\s|$|[,.!?])/.test(s)) return { date: addDaysStr(baseToday, 1), label: '내일' };
+  if (/(?:^|\s)모레(?:\s|$|[,.!?])/.test(s)) return { date: addDaysStr(baseToday, 2), label: '모레' };
+  if (/(?:^|\s)글피(?:\s|$|[,.!?])/.test(s)) return { date: addDaysStr(baseToday, 3), label: '글피' };
+
+  const daysLater = s.match(/(\d{1,3})\s*일\s*(?:후|뒤)/);
+  if (daysLater) {
+    const n = Number(daysLater[1]);
+    if (n >= 1 && n <= 365) return { date: addDaysStr(baseToday, n), label: `${n}일 후` };
+  }
+
+  const wkMap = { '일': 0, '월': 1, '화': 2, '수': 3, '목': 4, '금': 5, '토': 6 };
+  const wkMatch = s.match(/(이번\s*주|다음\s*주)\s*([월화수목금토일])(?:요일)?/);
+  if (wkMatch) {
+    const [y, m, d] = baseToday.split('-').map(Number);
+    const curDow = new Date(y, m - 1, d).getDay();
+    const curMon = (curDow + 6) % 7;       // Mon=0 .. Sun=6
+    const targetMon = (wkMap[wkMatch[2]] + 6) % 7;
+    let diff = wkMatch[1].startsWith('다음')
+      ? (7 - curMon) + targetMon
+      : targetMon - curMon;
+    if (diff < 0) diff += 7;
+    return { date: addDaysStr(baseToday, diff), label: wkMatch[0] };
+  }
+
+  const mdMatch = s.match(/(\d{1,2})\s*월\s*(\d{1,2})\s*일/);
+  if (mdMatch) {
+    const mo = Number(mdMatch[1]);
+    const dy = Number(mdMatch[2]);
+    if (mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31) {
+      const baseYr = Number(baseToday.slice(0, 4));
+      for (const yr of [baseYr, baseYr + 1]) {
+        const dt = new Date(yr, mo - 1, dy);
+        if (dt.getFullYear() === yr && dt.getMonth() + 1 === mo && dt.getDate() === dy) {
+          const cand = fmtDate(dt);
+          if (cand >= baseToday) return { date: cand, label: `${mo}월 ${dy}일` };
+        }
+      }
+    }
+  }
+  return null;
+}
+
 export function nextMondayStr(baseStr) {
   const [y, m, d] = baseStr.split('-').map(Number);
   const dt = new Date(y, m - 1, d);

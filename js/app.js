@@ -1,11 +1,11 @@
 import {
   CONTEXT_MAP,
-  addCollectionLinkToIndex, addDaysStr, baseName, buildVaultSummary,
-  escapeAttr, escapeHtml, extractBulletBlock, extractContextTag,
+  addCollectionLinkToIndex, addDaysStr, addMonthsStr, baseName, buildVaultSummary,
+  detectNaturalDate, escapeAttr, escapeHtml, extractBulletBlock, extractContextTag,
   formatBulletLine, getOrderedContextKeys,
   guessContextTag, insertBlockIntoSection, newCollectionTemplate,
   newDailyTemplate, newInboxTemplate, newMonthlyTemplate, newQtTemplate,
-  nextMondayStr, parseBulletLine, parseFrontmatter, relativeAssetHref,
+  nextMondayStr, parseBulletLine, parseFrontmatter, parseRepeatTag, relativeAssetHref,
   resolveRelativePath, searchVault, setBulletStatusAndMove,
   setLineContextTag, slugifyFilename, sortPriorityFirst, stripContextTag,
   todayStr, togglePriorityLine
@@ -327,7 +327,18 @@ applyFont(localStorage.getItem('bw_font') || 'sans');
 
 const IS_LOCALHOST = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname);
 if ('serviceWorker' in navigator && location.protocol !== 'file:' && !IS_LOCALHOST) {
-  navigator.serviceWorker.register('./sw.js').catch(() => {});
+  const hadController = Boolean(navigator.serviceWorker.controller);
+  let swReloadPrompted = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadController || swReloadPrompted) return;
+    swReloadPrompted = true;
+    showToast('새 버전이 준비되었습니다.', '새로고침', () => location.reload());
+  });
+  navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).then((reg) => {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') reg.update().catch(() => {});
+    });
+  }).catch(() => {});
 }
 
 // ============================================================
@@ -1865,36 +1876,6 @@ function bindCanvasInteractions(canvas, docTitleText) {
   bindContextDragHandles(canvas);
   bindContextDropZones(canvas);
 
-async function maybeScheduleRecurringTask(sourcePath, originalLine, updatedLines) {
-  if (!/^\s*-\s*\[\s\]\s+/.test(originalLine)) return;
-  const repeatMatch = originalLine.match(/#(매일|매주|격주|매달|매년)(?=\s|$)/);
-  if (!repeatMatch) return;
-  const completedLine = originalLine.replace(/^(\s*-\s*)\[\s\]/, '$1[x]');
-  if (!updatedLines.some(l => l === completedLine)) return;
-
-  const today = storage.lastTreeInfo.today || todayStr();
-  const baseMatch = sourcePath.match(/^bujo\/daily\/(\d{4}-\d{2}-\d{2})\.md$/);
-  const baseDate = baseMatch ? baseMatch[1] : today;
-  const freq = repeatMatch[1];
-  const nextDate = freq === '매일' ? addDaysStr(baseDate, 1)
-    : freq === '매주' ? addDaysStr(baseDate, 7)
-    : freq === '격주' ? addDaysStr(baseDate, 14)
-    : freq === '매달' ? addMonthsStr(baseDate, 1)
-    : addMonthsStr(baseDate, 12);
-
-  const nextPath = `bujo/daily/${nextDate}.md`;
-  const existing = storage.filesMap.get(nextPath) || '';
-  const cleanLine = originalLine.trim();
-  if (existing.split(/\r?\n/).some(l => l.trim() === cleanLine)) return;
-
-  const res = await appendEntryToFile(nextPath, [cleanLine], {
-    secRegex: /^할\s*일$|^항목$/,
-    fallbackHeading: '## 할 일',
-    createTemplateFn: () => newDailyTemplate(nextDate)
-  });
-  if (res?.ok) showToast(`🔁 다음 반복(${nextDate})에 자동 추가됨`);
-}
-
   // Toggle status
   canvas.querySelectorAll('[data-toggle-line]').forEach(el => {
     el.addEventListener('click', async e => {
@@ -2415,58 +2396,42 @@ function populateComposeSections(targetPath, preferYoutube = false) {
   sel.value = pick || sections[0];
 }
 
+async function maybeScheduleRecurringTask(sourcePath, originalLine, updatedLines) {
+  const before = parseBulletLine(originalLine);
+  if (!before || (before.kind !== 'todo' && before.kind !== 'priority')) return;
+  const freq = parseRepeatTag(before.text);
+  if (!freq) return;
+  const expectedDone = formatBulletLine(before, { kind: 'done', priority: before.kind === 'priority' });
+  if (!updatedLines.some(l => l === expectedDone)) return;
+
+  const today = storage.lastTreeInfo.today || todayStr();
+  const baseMatch = sourcePath.match(/^bujo\/daily\/(\d{4}-\d{2}-\d{2})\.md$/);
+  const baseDate = baseMatch ? baseMatch[1] : today;
+  const nextDate = freq === '매일' ? addDaysStr(baseDate, 1)
+    : freq === '매주' ? addDaysStr(baseDate, 7)
+    : freq === '격주' ? addDaysStr(baseDate, 14)
+    : freq === '매달' ? addMonthsStr(baseDate, 1)
+    : addMonthsStr(baseDate, 12);
+
+  const nextPath = `bujo/daily/${nextDate}.md`;
+  const existing = storage.filesMap.get(nextPath) || '';
+  const cleanLine = formatBulletLine(before, { indent: '', kind: before.kind === 'priority' ? 'priority' : 'todo', priority: before.kind === 'priority' });
+  if (existing.split(/\r?\n/).some(l => l.trim() === cleanLine)) return;
+
+  const res = await appendEntryToFile(nextPath, [cleanLine], {
+    secRegex: /^할\s*일$|^항목$/,
+    fallbackHeading: '## 할 일',
+    createTemplateFn: () => newDailyTemplate(nextDate)
+  });
+  if (res?.ok) showToast(`🔁 다음 반복(${nextDate})에 자동 추가됨`);
+}
+
 function syncComposeCtxVisibility() {
+  const isTask = qSym === 'todo' || qSym === 'priority';
   const row = document.getElementById('qCtxChips');
-  if (row) row.style.display = (qSym === 'todo' || qSym === 'priority') ? 'flex' : 'none';
-}
-
-function addDaysStr(dateStr, days) {
-  const [y, m, d] = dateStr.split('-').map(Number);
-  const dt = new Date(y, m - 1, d + days);
-  return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
-}
-
-function addMonthsStr(dateStr, months) {
-  const [y, m, d] = dateStr.split('-').map(Number);
-  const targetMonth = new Date(y, m - 1 + months, 1);
-  const lastDay = new Date(targetMonth.getFullYear(), targetMonth.getMonth() + 1, 0).getDate();
-  const clampedDay = Math.min(d, lastDay);
-  return `${targetMonth.getFullYear()}-${String(targetMonth.getMonth() + 1).padStart(2, '0')}-${String(clampedDay).padStart(2, '0')}`;
-}
-
-function detectNaturalDate(text, baseToday) {
-  const s = (text || '').trim();
-  if (!s) return null;
-  if (/(?:^|\s)내일(?:\s|$|[,.!?])/.test(s)) return { date: addDaysStr(baseToday, 1), label: '내일' };
-  if (/(?:^|\s)모레(?:\s|$|[,.!?])/.test(s)) return { date: addDaysStr(baseToday, 2), label: '모레' };
-  if (/(?:^|\s)글피(?:\s|$|[,.!?])/.test(s)) return { date: addDaysStr(baseToday, 3), label: '글피' };
-  const daysLater = s.match(/(\d{1,2})\s*일\s*(?:후|뒤)/);
-  if (daysLater) return { date: addDaysStr(baseToday, Number(daysLater[1])), label: `${daysLater[1]}일 후` };
-
-  const wkMap = { '일': 0, '월': 1, '화': 2, '수': 3, '목': 4, '금': 5, '토': 6 };
-  const wkMatch = s.match(/(이번\s*주|다음\s*주)\s*([월화수목금토일])(?:요일)?/);
-  if (wkMatch) {
-    const [y, m, d] = baseToday.split('-').map(Number);
-    const curDow = new Date(y, m - 1, d).getDay();
-    const targetDow = wkMap[wkMatch[2]];
-    let diff = targetDow - curDow;
-    if (wkMatch[1].startsWith('다음')) diff += 7;
-    else if (diff < 0) diff += 7;
-    return { date: addDaysStr(baseToday, diff), label: wkMatch[0] };
-  }
-
-  const mdMatch = s.match(/(\d{1,2})\s*월\s*(\d{1,2})\s*일/);
-  if (mdMatch) {
-    const mo = Number(mdMatch[1]);
-    const dy = Number(mdMatch[2]);
-    if (mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31) {
-      let yr = Number(baseToday.slice(0, 4));
-      let cand = `${yr}-${String(mo).padStart(2, '0')}-${String(dy).padStart(2, '0')}`;
-      if (cand < baseToday) cand = `${yr + 1}-${String(mo).padStart(2, '0')}-${String(dy).padStart(2, '0')}`;
-      return { date: cand, label: `${mo}월 ${dy}일` };
-    }
-  }
-  return null;
+  if (row) row.style.display = isTask ? 'flex' : 'none';
+  const repRow = document.getElementById('qRepeatChips');
+  if (repRow) repRow.style.display = isTask ? 'flex' : 'none';
 }
 
 function updateQuickDateSuggestion() {
@@ -2589,7 +2554,6 @@ function openComposeModal({ tab = 'quick', noteType = 'inbox', prefillText = '',
   document.getElementById('qAttachStatus').textContent = '';
   document.getElementById('nAttachStatus').textContent = '';
   document.getElementById('qContentInput').value = prefillText;
-  updateQuickDateSuggestion();
   document.getElementById('nTitleInput').value = '';
   document.getElementById('nBodyInput').value = '';
   document.getElementById('nTypeSelect').value = noteType;
@@ -2597,6 +2561,7 @@ function openComposeModal({ tab = 'quick', noteType = 'inbox', prefillText = '',
   updateNoteTypeFields();
   syncComposeCtxVisibility();
   populateComposeTargets(preferredTarget || (viewMode === 'file' ? currentPath : ''));
+  updateQuickDateSuggestion();
   setComposeTab(tab);
   document.getElementById('composeModal').classList.add('open');
   setTimeout(() => {
@@ -2625,6 +2590,7 @@ document.querySelectorAll('[data-compose-tab]').forEach(b => b.addEventListener(
 document.getElementById('nTypeSelect').addEventListener('change', updateNoteTypeFields);
 document.getElementById('qTargetSelect').addEventListener('change', () => {
   syncQuickDailyDateUI();
+  updateQuickDateSuggestion();
   populateComposeSections(getEffectiveQuickTargetPath(), Boolean(extractYoutubeId(document.getElementById('qContentInput').value)));
 });
 document.getElementById('qDateChips')?.addEventListener('click', e => {
@@ -2636,10 +2602,12 @@ document.getElementById('qDateChips')?.addEventListener('click', e => {
     : addMonthsStr(today, Number(btn.dataset.qMonthOffset));
   document.getElementById('qDateInput').value = nextDate;
   syncQuickDailyDateUI();
+  updateQuickDateSuggestion();
   populateComposeSections(getEffectiveQuickTargetPath(), Boolean(extractYoutubeId(document.getElementById('qContentInput').value)));
 });
 document.getElementById('qDateInput')?.addEventListener('change', () => {
   syncQuickDailyDateUI();
+  updateQuickDateSuggestion();
   populateComposeSections(getEffectiveQuickTargetPath(), Boolean(extractYoutubeId(document.getElementById('qContentInput').value)));
 });
 
@@ -2770,7 +2738,7 @@ document.getElementById('btnComposeSubmit').addEventListener('click', async () =
           const resolvedCtx = qCtx === 'auto' ? guessContextTag(line) : (qCtx === 'none' ? '' : qCtx);
           if (resolvedCtx) line = `${line} @${resolvedCtx}`;
         }
-        if ((qSym === 'todo' || qSym === 'priority') && qRepeat && !/#(매일|매주|격주|매달|매년)\b/.test(line)) {
+        if ((qSym === 'todo' || qSym === 'priority') && qRepeat && !parseRepeatTag(line)) {
           line = `${line} #${qRepeat}`;
         }
         mdLines.push(prefix + line);
