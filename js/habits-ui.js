@@ -512,6 +512,13 @@ export function createHabitsUiController({ storage, withFileLock, persistFile, g
   return {
     findLatestMonthlyContent,
     getEffectiveHabitsForMonth,
+    getAutoStatusMapForDate,
+    setAutoHabitDismissed: (autoType, dateStr, dismissed) => {
+      if (!autoType || !dateStr) return;
+      const key = `${autoType}:${dateStr}`;
+      if (dismissed) dismissedAutoHabits.add(key);
+      else dismissedAutoHabits.delete(key);
+    },
     buildDailyHabitStripMarkup,
     mutateMonthlyHabits,
     maybeAutoCheckHabitAfterSave,

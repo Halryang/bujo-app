@@ -41,6 +41,7 @@ export function createViewsController({
   dragCtrl,
   previewCtrl,
   habitsUi,
+  routineUi,
   maybeScheduleRecurringTask,
   triggerFilePicker,
   uploadAndFormatImage,
@@ -497,13 +498,16 @@ export function createViewsController({
     const defCtx = storage.lastTreeInfo.defaultContext || '';
     const dailyMatch = st.currentPath.match(/^bujo\/daily\/(\d{4}-\d{2}-\d{2})\.md$/i);
     const monthlyMatch = st.currentPath.match(/^bujo\/(\d{4}-\d{2})\.md$/i);
+    const routineBar = dailyMatch && routineUi
+      ? routineUi.buildQuietRoutineBarInfo(dailyMatch[1])
+      : { html: '', prompt: null };
     let dailyHabitInserted = false;
     let skipQuickAddForPrevH2 = false;
     let html = buildAlertBannersHtml();
     let bIdx = 0;
     const wrapBlk = (inner) => `<div class="blk ${bIdx === st.focusedBlk ? 'focused' : ''}" data-bidx="${bIdx++}">${inner}</div>`;
 
-    if (st.currentPath === `bujo/daily/${today}.md` && vault && vault.migrationTasks.length > 0) {
+    if (st.currentPath === `bujo/daily/${today}.md` && vault && vault.migrationTasks.length > 0 && !(routineBar.prompt && routineBar.prompt.phase === 'am')) {
       html +=
         `<div class="doc-banner amber">` +
           `<span>이전 데일리 로그에 미완료 항목 <strong>${vault.migrationTasks.length}건</strong>이 남아 있습니다.</span>` +
@@ -670,6 +674,7 @@ export function createViewsController({
         if (lastH2Idx >= 0 && !skipQuickAddForPrevH2) html += addQuickAddAt(i, lastH2SecId);
         skipQuickAddForPrevH2 = false;
         if (dailyMatch && !dailyHabitInserted) {
+          if (routineBar.html) html += routineBar.html;
           html += habitsUi.buildDailyHabitStripMarkup(dailyMatch[1], today);
           dailyHabitInserted = true;
         }
@@ -867,6 +872,7 @@ export function createViewsController({
     }
 
     if (dailyMatch && !dailyHabitInserted) {
+      if (routineBar.html) html += routineBar.html;
       html += habitsUi.buildDailyHabitStripMarkup(dailyMatch[1], today);
     }
     if (lastH2Idx >= 0 && !skipQuickAddForPrevH2) html += addQuickAddAt(lines.length, lastH2SecId);
@@ -874,6 +880,7 @@ export function createViewsController({
 
     bindAlertBanners(canvas);
     bindCanvasInteractions(canvas);
+    routineUi?.bindQuietRoutineBar(canvas);
     habitsUi.bindHabitInteractions(canvas);
     previewCtrl.hydratePreviews();
     previewCtrl.hydrateGhAssets();

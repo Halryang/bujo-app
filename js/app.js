@@ -15,6 +15,7 @@ import {
 import { createPreviewController } from './previews.js';
 import { createContextDragController } from './drag-context.js';
 import { createHabitsUiController } from './habits-ui.js';
+import { createRoutineUiController } from './routine-ui.js';
 import { createModalsController } from './modals.js';
 import { createViewsController } from './views.js';
 
@@ -173,6 +174,20 @@ const modals = createModalsController({
   syncMoreMenuLabels
 });
 
+const routineUi = createRoutineUiController({
+  storage,
+  getVault: () => state.vault,
+  getState,
+  withFileLock,
+  persistFile,
+  appendEntryToFile,
+  habitsUi,
+  maybeScheduleRecurringTask: (...args) => modals.maybeScheduleRecurringTask(...args),
+  openFile,
+  renderCanvas: () => views.renderCanvas(),
+  renderContextsCanvas: () => views.renderContextsCanvas()
+});
+
 const views = createViewsController({
   storage,
   getVault: () => state.vault,
@@ -191,6 +206,7 @@ const views = createViewsController({
   dragCtrl,
   previewCtrl,
   habitsUi,
+  routineUi,
   maybeScheduleRecurringTask: modals.maybeScheduleRecurringTask,
   triggerFilePicker,
   uploadAndFormatImage,
@@ -205,6 +221,7 @@ function rebuildVaultAndNav() {
   state.vault = buildVaultSummary(storage.filesMap, storage.metaMap, today);
   views.renderNav();
   updateMigrationBadge();
+  routineUi.syncRoutineTriggerLabel();
 }
 
 function updateMigrationBadge() {
@@ -493,6 +510,7 @@ function syncPreviewButtons() {
 }
 
 function syncMoreMenuLabels() {
+  routineUi.syncRoutineTriggerLabel();
   const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
   setVal('menuRawVal', state.rawMode ? '켜짐' : '꺼짐');
   setVal('menuThemeVal', document.body.classList.contains('dark') ? '다크' : '라이트');
@@ -663,6 +681,7 @@ document.addEventListener('keydown', (e) => {
     modals.closeComposeModal();
     modals.closeConflictModal();
     habitsUi.closeHabitModal();
+    routineUi.closeRoutineModal();
     document.querySelectorAll('.ctx-chip-wrap.open').forEach((w) => w.classList.remove('open'));
   }
 });
@@ -1035,6 +1054,7 @@ bindDialogEvents();
 views.bindSidebarEvents();
 modals.bindModalEvents();
 habitsUi.bindHabitModalEvents();
+routineUi.bindRoutineEvents();
 
 // Boot: hydrate IDB & flush pending outbox BEFORE loading/opening so state.currentVersion is never stale
 await storage.waitForCacheReady();

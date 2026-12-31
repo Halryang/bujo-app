@@ -34,10 +34,12 @@
 
     <div class="controls">
       <button class="btn" id="btnSearch" title="전역 검색 (Ctrl+K)">⌕<span class="hide-mobile-lbl"> 검색</span></button>
+      <button class="btn" id="btnRoutine" title="아침/저녁 3분 루틴"><span class="routine-btn-ico" aria-hidden="true">☀</span><span class="hide-mobile-lbl"> 루틴</span></button>
       <button class="btn" id="btnMigrate" title="이전 미완료 이월 리뷰">⇄<span class="hide-mobile-lbl"> 이월</span><span class="btn-badge" id="migBadge" style="display:none"></span></button>
       <div class="more-menu-wrap" id="moreMenuWrap">
         <button class="btn mobile-only-btn" id="btnMoreMenu" title="화면 · 원문 · 테마" aria-expanded="false">⋯</button>
         <div class="more-menu-pop" id="moreMenuPop">
+          <button type="button" class="more-menu-item" id="btnMenuRoutine"><span>아침/저녁 3분 루틴</span><span class="more-menu-val" id="menuRoutineVal">아침 3분</span></button>
           <button type="button" class="more-menu-item" id="btnMenuRaw"><span>MD 원문 편집</span><span class="more-menu-val" id="menuRawVal">꺼짐</span></button>
           <button type="button" class="more-menu-item" id="btnMenuTheme"><span>화면 테마</span><span class="more-menu-val" id="menuThemeVal">라이트</span></button>
           <button type="button" class="more-menu-item" id="btnMenuPreview"><span>이미지·링크 미리보기</span><span class="more-menu-val" id="menuPreviewVal">켜짐</span></button>
@@ -181,6 +183,29 @@
       <button type="button" class="ctx-pill" data-search-cat="weekly">주간</button>
     </div>
     <div class="search-results" id="searchResults"></div>
+  </div>
+</div>
+
+<!-- Sunsama-Style AM/PM 3-Minute Routine Modal -->
+<div class="modal-overlay top-aligned" id="routineModal">
+  <div class="modal-card routine-card">
+    <div class="routine-head">
+      <div class="routine-head-left">
+        <div class="seg-tabs" id="routinePhaseTabs">
+          <button type="button" class="seg-btn active" data-r-phase="am">☀ 아침</button>
+          <button type="button" class="seg-btn" data-r-phase="pm">☾ 저녁</button>
+        </div>
+        <div class="routine-date-meta" id="routineDateMeta"></div>
+      </div>
+      <button type="button" class="modal-close" id="btnCloseRoutine" title="닫기">×</button>
+    </div>
+    <div class="routine-stepper" id="routineStepper"></div>
+    <div class="modal-body routine-body" id="routineBody"></div>
+    <div class="modal-foot routine-foot">
+      <button type="button" class="gh-btn" id="btnRoutinePrev">← 이전</button>
+      <span class="routine-step-counter" id="routineStepCounter">1 / 3</span>
+      <button type="button" class="gh-btn primary" id="btnRoutineNext">다음 →</button>
+    </div>
   </div>
 </div>
 
