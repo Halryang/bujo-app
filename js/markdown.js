@@ -2,6 +2,16 @@
 
 import { CONTEXT_DEFS, CONTEXT_MAP, escapeAttr, escapeHtml, resolveRelativePath } from './bujo-core.js';
 
+export function findHtmlCommentEndLine(lines, startIdx) {
+  const first = String(lines[startIdx] || '').trim();
+  if (!first.startsWith('<!--')) return -1;
+  if (first.includes('-->')) return startIdx;
+  for (let j = startIdx + 1; j < lines.length; j++) {
+    if (String(lines[j] || '').includes('-->')) return j;
+  }
+  return lines.length - 1;
+}
+
 export function formatAtLabelHtml(name, cls = '') {
   const toneCls = cls ? ` ctx-tone ${cls}` : '';
   return `<span class="at-label${toneCls}"><span class="at-sigil">@</span>${escapeHtml(name)}</span>`;

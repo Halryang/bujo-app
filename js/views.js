@@ -9,8 +9,8 @@ import {
   stripContextTag, todayStr, togglePriorityLine
 } from './bujo-core.js';
 import {
-  buildContextChipHtml, buildPreviewListHtml, formatAtLabelHtml,
-  renderCalloutHtml, renderFrontmatterHtml, renderInline
+  buildContextChipHtml, buildPreviewListHtml, findHtmlCommentEndLine,
+  formatAtLabelHtml, renderCalloutHtml, renderFrontmatterHtml, renderInline
 } from './markdown.js';
 import { isSingleHttpUrl, resolveSmartLink } from './media.js';
 import {
@@ -639,6 +639,12 @@ export function createViewsController({
         }
         if (i < lines.length && /^```/.test(lines[i].trim())) i++;
         html += wrapBlk(`<pre class="md-codeblock"><code>${escapeHtml(codeLines.join('\n'))}</code></pre>`);
+        continue;
+      }
+
+      const commentEnd = findHtmlCommentEndLine(lines, i);
+      if (commentEnd >= i) {
+        i = commentEnd + 1;
         continue;
       }
 
