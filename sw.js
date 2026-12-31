@@ -1,6 +1,6 @@
 // Atomic-precached network-first service worker for BuJo PWA.
 // Cleans old caches on activate, normalizes shell query-string keys, and bypasses /api/.
-const CACHE_NAME = 'bujo-shell-202612311058';
+const CACHE_NAME = 'bujo-shell-20261231105954';
 const CORE_ASSETS = [
   './',
   './index.html',
@@ -19,7 +19,15 @@ const CORE_ASSETS = [
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME)
-      .then((cache) => cache.addAll(CORE_ASSETS))
+      .then((cache) => Promise.all(
+        CORE_ASSETS.map((asset) => {
+          const req = new Request(new URL(asset, self.location.href).href, { cache: 'reload' });
+          return fetch(req).then((res) => {
+            if (!res.ok) throw new Error(`Precache failed: ${asset} (${res.status})`);
+            return cache.put(new Request(new URL(asset, self.location.href).href), res);
+          });
+        })
+      ))
       .then(() => self.skipWaiting())
   );
 });
@@ -50,7 +58,7 @@ self.addEventListener('fetch', (event) => {
     : new Request(url.origin + url.pathname);
 
   event.respondWith(
-    fetch(req)
+    fetch(req.url, { cache: 'no-cache', credentials: 'same-origin' })
       .then((res) => {
         if (res && res.status === 200) {
           const copy = res.clone();

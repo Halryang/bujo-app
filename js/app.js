@@ -9,17 +9,17 @@ import {
   resolveRelativePath, searchVault, setBulletStatusAndMove,
   setLineContextTag, slugifyFilename, sortPriorityFirst, stripContextTag,
   todayStr, togglePriorityLine
-} from './bujo-core.js';
+} from './bujo-core.js?v=20261231105954';
 
-import { BuJoStorage, IS_GITHUB_MODE } from './storage.js';
+import { BuJoStorage, IS_GITHUB_MODE } from './storage.js?v=20261231105954';
 import {
   buildContextChipHtml, buildPreviewListHtml, formatAtLabelHtml,
   renderCalloutHtml, renderFrontmatterHtml, renderInline
-} from './markdown.js';
+} from './markdown.js?v=20261231105954';
 import {
   compressImage, extractYoutubeId, generateAssetFilename,
   isDirectImageUrl, isSingleHttpUrl, resolveSmartLink
-} from './media.js';
+} from './media.js?v=20261231105954';
 import {
   DEFAULT_HABITS, buildMonthWeeks, cloneHabitDefs,
   detectPmReflectionCompleted, detectQtCompleted,
@@ -27,7 +27,7 @@ import {
   getWeekIndexForDay, isRestDay, parseHabitsFromMonthly,
   renderDailyHabitStripHtml, renderMonthlyHabitsDesktopHtml,
   renderMonthlyHabitsMobileHtml, upsertHabitsInMonthly
-} from './habits.js';
+} from './habits.js?v=20261231105954';
 
 // ============================================================
 // State
