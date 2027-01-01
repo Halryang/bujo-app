@@ -558,7 +558,7 @@ export function moveBulletBlockToTarget(lines, srcIdx, targetIdx, placement = 'a
 
   const getIndentLevel = (ln) => {
     const raw = (ln.match(/^(\s*)/)?.[1] || '').replace(/\t/g, '  ');
-    return Math.floor(raw.length / 2);
+    return Math.ceil(raw.length / 2);
   };
 
   const srcBaseLevel = getIndentLevel(srcBlock[0]);
@@ -591,6 +591,64 @@ export function moveBulletBlockToTarget(lines, srcIdx, targetIdx, placement = 'a
 
   const changed = next.length !== lines.length || next.some((ln, idx) => ln !== lines[idx]);
   return { ok: true, changed, lines: next, newIndex: insertIdx, blockLength: movedBlock.length };
+}
+
+export function moveBulletBlockToSection(lines, srcIdx, h2LineIdx) {
+  if (!Array.isArray(lines)) return { ok: false, reason: 'invalid-lines' };
+  if (srcIdx < 0 || srcIdx >= lines.length || h2LineIdx < 0 || h2LineIdx >= lines.length) {
+    return { ok: false, reason: 'out-of-range' };
+  }
+  if (!parseBulletLine(lines[srcIdx])) return { ok: false, reason: 'not-bullet' };
+  if (!/^##\s+/.test(lines[h2LineIdx])) return { ok: false, reason: 'not-h2' };
+
+  const srcBlock = extractBulletBlock(lines, srcIdx);
+  const getIndentLevel = (ln) => {
+    const raw = (ln.match(/^(\s*)/)?.[1] || '').replace(/\t/g, '  ');
+    return Math.ceil(raw.length / 2);
+  };
+  const srcBaseLevel = getIndentLevel(srcBlock[0]);
+  const movedBlock = srcBlock.map((ln) => {
+    const relLevel = Math.max(0, getIndentLevel(ln) - srcBaseLevel);
+    const nextLevel = Math.min(3, relLevel);
+    return `${'  '.repeat(nextLevel)}${ln.replace(/^\s*/, '')}`;
+  });
+
+  const next = lines.slice();
+  let targetH2 = h2LineIdx;
+  next.splice(srcIdx, srcBlock.length);
+  if (srcIdx < targetH2) targetH2 -= srcBlock.length;
+
+  if (srcIdx > 0 && srcIdx < next.length && next[srcIdx - 1].trim() === '' && next[srcIdx].trim() === '') {
+    next.splice(srcIdx, 1);
+    if (srcIdx < targetH2) targetH2 -= 1;
+  }
+
+  let endIdx = next.length;
+  for (let j = targetH2 + 1; j < next.length; j++) {
+    if (/^#{1,2}\s+/.test(next[j])) { endIdx = j; break; }
+  }
+
+  const nonBlank = [];
+  for (let i = targetH2 + 1; i < endIdx; i++) {
+    if (next[i].trim() !== '') nonBlank.push(i);
+  }
+
+  let newIndex = endIdx;
+  if (nonBlank.length === 1 && /^\s*-\s*(?:\[[ xX~]\]\s*(?:•\s*)?|`?(?:–|○|\*)`?\s*)?$/.test(next[nonBlank[0]])) {
+    newIndex = nonBlank[0];
+    next.splice(nonBlank[0], 1, ...movedBlock);
+  } else {
+    let insertAt = endIdx;
+    while (insertAt > targetH2 + 1 && next[insertAt - 1].trim() === '') insertAt--;
+    const toInsert = [...movedBlock];
+    if (insertAt === targetH2 + 1) toInsert.unshift('');
+    if (insertAt < next.length && next[insertAt].trim() !== '') toInsert.push('');
+    newIndex = insertAt + (insertAt === targetH2 + 1 ? 1 : 0);
+    next.splice(insertAt, 0, ...toInsert);
+  }
+
+  const changed = next.length !== lines.length || next.some((ln, idx) => ln !== lines[idx]);
+  return { ok: true, changed, lines: next, newIndex, blockLength: movedBlock.length };
 }
 
 export function prepareDailyReschedule({

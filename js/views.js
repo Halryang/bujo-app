@@ -882,6 +882,7 @@ export function createViewsController({
     let i = 0;
     let lastH2Idx = -1;
     let lastH2SecId = 0;
+    let lastH2Title = '';
     let h2Seq = 0;
     let prevWasH1 = false;
 
@@ -891,9 +892,18 @@ export function createViewsController({
       i = fm.endIdx + 1;
     }
 
-    const addQuickAddAt = (insertLineIdx, secId) => {
+    const getDefaultSymForSectionTitle = (title) => {
+      const t = String(title || '').trim();
+      if (/메모|회고|노트|기록|아이디어|생각/.test(t)) return { key: 'note', glyph: '–' };
+      if (/일정|핵심|스케줄/.test(t)) return { key: 'event', glyph: '○' };
+      return { key: 'todo', glyph: '•' };
+    };
+
+    const addQuickAddAt = (insertLineIdx, secId, secTitle = '') => {
       if (st.currentReadonly) return '';
       const curDailyDate = dailyMatch ? dailyMatch[1] : '';
+      const defSym = getDefaultSymForSectionTitle(secTitle);
+      const showCtxInit = defSym.key === 'todo' || defSym.key === 'priority';
       const datePickerHtml = curDailyDate
         ? `<span class="add-date-wrap" data-add-date="${curDailyDate}">` +
             `<button type="button" class="add-date-btn" data-add-date-toggle="1" title="저장할 날짜 변경">${escapeHtml(formatCompactDateLabel(curDailyDate, today))}</button>` +
@@ -902,8 +912,8 @@ export function createViewsController({
         : '';
       return wrapBlk(
         `<div class="add-row collapsed" data-insert="${insertLineIdx}" data-add-sec="${secId}"${curDailyDate ? ` data-cur-daily="${curDailyDate}"` : ''}>` +
-          `<button type="button" class="sym-pick" data-sym="todo" title="기호 변경 (• / * / ○ / –)">•</button>` +
-          `<button type="button" class="ctx-add-pick" data-add-ctx="none" title="영역 직접 선택">영역</button>` +
+          `<button type="button" class="sym-pick" data-sym="${defSym.key}" title="기호 변경 (• / * / ○ / –)">${defSym.glyph}</button>` +
+          `<button type="button" class="ctx-add-pick" data-add-ctx="none" title="영역 직접 선택"${showCtxInit ? '' : ' style="display:none"'}>영역</button>` +
           datePickerHtml +
           `<textarea class="add-input" rows="1" placeholder="새 항목 입력 (줄바꿈으로 여러 항목 · URL 가능)"></textarea>` +
           `<button type="button" class="add-submit-btn" data-row-submit="1" title="항목 추가">추가</button>` +
@@ -992,8 +1002,11 @@ export function createViewsController({
         : '';
 
       const indentStyle = pad > 0 ? ` style="--item-indent:${pad}px"` : '';
+      const emptySecDropAttr = (isEmptyBullet && !st.currentReadonly && lastH2Idx >= 0)
+        ? ` data-sec-drop-line="${lastH2Idx}" data-sec-drop-title="${escapeAttr(lastH2Title)}"`
+        : '';
       return wrapBlk(
-        `<div class="item${isPriority ? ' is-priority' : ''}${groupedInContext ? ' in-ctx-group' : ''}${isEmptyBullet ? ' is-empty' : ''}"${indentStyle} data-line="${lineIdx}">` +
+        `<div class="item${isPriority ? ' is-priority' : ''}${groupedInContext ? ' in-ctx-group' : ''}${isEmptyBullet ? ' is-empty' : ''}"${indentStyle} data-line="${lineIdx}"${emptySecDropAttr}>` +
           `<span class="glyph ${glyphCls}"${dragAttrs} data-toggle-line="${lineIdx}" title="${glyphTitle}">${b.glyph}</span>` +
           `<span class="item-text ${stateCls}" data-edit-line="${lineIdx}">${emptyPlaceholder}${inlineCtxTagHtml}</span>` +
           moreBtnHtml +
@@ -1054,7 +1067,7 @@ export function createViewsController({
 
       if (line.startsWith('## ')) {
         prevWasH1 = false;
-        if (lastH2Idx >= 0 && !skipQuickAddForPrevH2) html += addQuickAddAt(i, lastH2SecId);
+        if (lastH2Idx >= 0 && !skipQuickAddForPrevH2) html += addQuickAddAt(i, lastH2SecId, lastH2Title);
         skipQuickAddForPrevH2 = false;
         if (dailyMatch && !dailyHabitInserted) {
           if (routineBar.html) html += routineBar.html;
@@ -1063,6 +1076,7 @@ export function createViewsController({
         }
         lastH2Idx = i;
         const h2Title = line.slice(3).trim();
+        lastH2Title = h2Title;
         const isDoneSection = /^완료$/.test(h2Title);
         const isHabitSection = Boolean(monthlyMatch && /^이달의\s*습관$/.test(h2Title));
         if (isDoneSection) skipQuickAddForPrevH2 = true;
@@ -1081,7 +1095,10 @@ export function createViewsController({
         } else if (!st.currentReadonly && !isDoneSection && !isHabitSection) {
           h2RightHtml = `<button type="button" class="h2-add-btn" data-open-add-sec="${curSecId}" title="이 섹션에 항목 추가">＋ 추가</button>`;
         }
-        html += wrapBlk(`<div class="h2-row"><h2 class="h2"><span class="hash">##</span>${renderInline(line.slice(3), inlineOpts)}</h2>${h2RightHtml}</div>`);
+        const h2DropAttr = (!st.currentReadonly && !isHabitSection)
+          ? ` data-sec-drop-line="${i}" data-sec-drop-title="${escapeAttr(h2Title)}"`
+          : '';
+        html += wrapBlk(`<div class="h2-row"${h2DropAttr}><h2 class="h2"><span class="hash">##</span>${renderInline(line.slice(3), inlineOpts)}</h2>${h2RightHtml}</div>`);
         i++;
 
         if (monthlyMatch && /^이달의\s*습관$/.test(h2Title)) {
@@ -1281,7 +1298,7 @@ export function createViewsController({
       if (routineBar.html) html += routineBar.html;
       html += habitsUi.buildDailyHabitStripMarkup(dailyMatch[1], today);
     }
-    if (lastH2Idx >= 0 && !skipQuickAddForPrevH2) html += addQuickAddAt(lines.length, lastH2SecId);
+    if (lastH2Idx >= 0 && !skipQuickAddForPrevH2) html += addQuickAddAt(lines.length, lastH2SecId, lastH2Title);
     canvas.innerHTML = html;
 
     bindAlertBanners(canvas);
@@ -1936,13 +1953,14 @@ export function createViewsController({
     ];
 
     canvas.querySelectorAll('.add-row').forEach((row) => {
-      let sIdx = 0;
+      const btn = row.querySelector('.sym-pick');
+      const initSymKey = btn?.dataset.sym || 'todo';
+      let sIdx = Math.max(0, syms.findIndex((s) => s.key === initSymKey));
       let cIdx = 0;
       const curDailyDate = row.dataset.curDaily || '';
       let targetAddDate = curDailyDate;
       const secId = row.dataset.addSec || '';
       const suggestBox = secId ? canvas.querySelector(`.add-date-suggest[data-add-suggest-sec="${secId}"]`) : null;
-      const btn = row.querySelector('.sym-pick');
       const ctxBtn = row.querySelector('.ctx-add-pick');
       const dateWrap = row.querySelector('.add-date-wrap');
       const dateBtn = row.querySelector('[data-add-date-toggle]');
@@ -2066,7 +2084,12 @@ export function createViewsController({
         let insertAt = Number(row.dataset.insert);
         const arr = getState().currentContent.split(/\r?\n/);
         while (insertAt > 0 && arr[insertAt - 1].trim() === '') insertAt--;
-        arr.splice(insertAt, 0, ...linesToInsert);
+        // Replace single empty placeholder line (e.g. "- `–` ") if present at section tail
+        if (insertAt > 0 && /^\s*-\s*(?:\[[ xX~]\]\s*(?:•\s*)?|`?(?:–|○|\*)`?\s*)?$/.test(arr[insertAt - 1])) {
+          arr.splice(insertAt - 1, 1, ...linesToInsert);
+        } else {
+          arr.splice(insertAt, 0, ...linesToInsert);
+        }
         await saveNow(arr.join('\n'));
         renderCanvas();
         if (linesToInsert.length >= 2) {

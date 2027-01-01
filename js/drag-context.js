@@ -6,13 +6,13 @@ import { CONTEXT_MAP, getOrderedContextKeys } from './bujo-core.js';
 import { formatAtLabelHtml } from './markdown.js';
 import { clampPopover } from './ui-helpers.js';
 
-export function createContextDragController({ storage, getCurrentPath, onMoveContext, onReorderItem }) {
-  let activeDrag = null; // { task, rowEl, ghostBaseText, activeCtxZone, activeItemDrop }
+export function createContextDragController({ storage, getCurrentPath, onMoveContext, onReorderItem, onMoveToSection }) {
+  let activeDrag = null; // { task, rowEl, ghostBaseText, activeCtxZone, activeItemDrop, activeSectionDrop }
   let lastDragEndedAt = 0;
 
   function clearDragHighlights() {
-    document.querySelectorAll('.drag-over, .drop-before, .drop-after, .drop-child').forEach((el) => {
-      el.classList.remove('drag-over', 'drop-before', 'drop-after', 'drop-child');
+    document.querySelectorAll('.drag-over, .drop-before, .drop-after, .drop-child, .drop-section').forEach((el) => {
+      el.classList.remove('drag-over', 'drop-before', 'drop-after', 'drop-child', 'drop-section');
     });
   }
 
@@ -38,12 +38,16 @@ export function createContextDragController({ storage, getCurrentPath, onMoveCon
 
   // Hit-test priority:
   // 1. Explicit context drop zones (dock, sidebar, filter tabs, context-view cards)
-  // 2. Document bullet items (.item[data-line]) for 3-zone reorder/nesting — BEFORE enclosing .ctx-group-zone
-  // 3. Enclosing .ctx-group-zone (header / empty area of another context group)
+  // 2. Document bullet items (.item[data-line]:not(.is-empty)) for 3-zone reorder/nesting — BEFORE enclosing .ctx-group-zone
+  // 3. Section drop targets (.h2-row[data-sec-drop-line] or empty placeholder .item.is-empty[data-sec-drop-line])
+  // 4. Proximity snap to nearest .item within 10px vertical gap or left indent margin (helps PC mouse precision)
+  // 5. Enclosing .ctx-group-zone (header / empty area of another context group)
   function resolveDropTarget(clientX, clientY, task) {
     const ghostEl = document.getElementById('ctxTouchGhost');
     const hits = document.elementsFromPoint(clientX, clientY);
+    const sameDoc = task.path === getCurrentPath();
     let itemHit = null;
+    let sectionHit = null;
     let groupZoneHit = null;
 
     for (const h of hits) {
@@ -59,7 +63,7 @@ export function createContextDragController({ storage, getCurrentPath, onMoveCon
         }
       }
 
-      if (!itemHit && onReorderItem && task.path === getCurrentPath()) {
+      if (!itemHit && onReorderItem && sameDoc) {
         const itemEl = h.closest('.item[data-line]:not(.is-empty)');
         if (itemEl) {
           const lineNum = Number(itemEl.dataset.line);
@@ -68,14 +72,58 @@ export function createContextDragController({ storage, getCurrentPath, onMoveCon
           }
         }
       }
+
+      if (!sectionHit && onMoveToSection && sameDoc) {
+        const secEl = h.closest('[data-sec-drop-line]');
+        if (secEl) {
+          const h2Num = Number(secEl.dataset.secDropLine);
+          if (!Number.isNaN(h2Num) && h2Num >= 0) {
+            sectionHit = { el: secEl, h2LineIndex: h2Num, title: secEl.dataset.secDropTitle || '섹션' };
+          }
+        }
+      }
     }
 
-    if (itemHit) {
-      const placement = getDropPlacement(itemHit, clientY);
-      const lineIndex = Number(itemHit.dataset.line);
-      const parentZone = itemHit.closest('.ctx-group-zone[data-ctx-drop]');
+    const buildItemResult = (el, placementOverride = null) => {
+      const placement = placementOverride || getDropPlacement(el, clientY);
+      const lineIndex = Number(el.dataset.line);
+      const parentZone = el.closest('.ctx-group-zone[data-ctx-drop]');
       const targetContext = parentZone ? (parentZone.dataset.ctxDrop || '') : undefined;
-      return { kind: 'item', rowEl: itemHit, lineIndex, placement, targetContext };
+      return { kind: 'item', rowEl: el, lineIndex, placement, targetContext };
+    };
+
+    if (itemHit) return buildItemResult(itemHit);
+    if (sectionHit) return { kind: 'section', ...sectionHit };
+
+    // Proximity snap for 8px row gaps or left indent margin on desktop mouse
+    if (onReorderItem && sameDoc) {
+      const canvas = document.getElementById('canvas');
+      const canvasRect = canvas?.getBoundingClientRect();
+      if (canvasRect && clientX >= canvasRect.left - 32 && clientX <= canvasRect.right + 32) {
+        let bestEl = null;
+        let bestDist = 11;
+        let bestPlacement = null;
+        canvas.querySelectorAll('.item[data-line]:not(.is-empty)').forEach((row) => {
+          const lineNum = Number(row.dataset.line);
+          if (Number.isNaN(lineNum) || lineNum === task.lineIndex) return;
+          const r = row.getBoundingClientRect();
+          if (r.height <= 0) return;
+          if (clientY >= r.top && clientY <= r.bottom) {
+            bestEl = row;
+            bestDist = 0;
+            bestPlacement = getDropPlacement(row, clientY);
+          } else if (clientY < r.top && (r.top - clientY) < bestDist) {
+            bestEl = row;
+            bestDist = r.top - clientY;
+            bestPlacement = 'before';
+          } else if (clientY > r.bottom && (clientY - r.bottom) < bestDist) {
+            bestEl = row;
+            bestDist = clientY - r.bottom;
+            bestPlacement = 'after';
+          }
+        });
+        if (bestEl) return buildItemResult(bestEl, bestPlacement);
+      }
     }
 
     if (groupZoneHit && task.allowCtx) {
@@ -93,9 +141,10 @@ export function createContextDragController({ storage, getCurrentPath, onMoveCon
     const ghostEl = document.getElementById('ctxTouchGhost');
 
     if (target?.kind === 'ctx') {
-      if (activeDrag.activeCtxZone !== target.zone || activeDrag.activeItemDrop) {
+      if (activeDrag.activeCtxZone !== target.zone || activeDrag.activeItemDrop || activeDrag.activeSectionDrop) {
         clearDragHighlights();
         activeDrag.activeItemDrop = null;
+        activeDrag.activeSectionDrop = null;
         activeDrag.activeCtxZone = target.zone;
         target.zone.classList.add('drag-over');
         if (ghostEl) {
@@ -108,9 +157,10 @@ export function createContextDragController({ storage, getCurrentPath, onMoveCon
 
     if (target?.kind === 'item') {
       const prev = activeDrag.activeItemDrop;
-      if (!prev || prev.rowEl !== target.rowEl || prev.placement !== target.placement) {
+      if (!prev || prev.rowEl !== target.rowEl || prev.placement !== target.placement || activeDrag.activeSectionDrop) {
         clearDragHighlights();
         activeDrag.activeCtxZone = null;
+        activeDrag.activeSectionDrop = null;
         activeDrag.activeItemDrop = target;
         target.rowEl.classList.add(`drop-${target.placement}`);
         if (ghostEl) {
@@ -122,10 +172,26 @@ export function createContextDragController({ storage, getCurrentPath, onMoveCon
       return;
     }
 
-    if (activeDrag.activeCtxZone || activeDrag.activeItemDrop) {
+    if (target?.kind === 'section') {
+      const prev = activeDrag.activeSectionDrop;
+      if (!prev || prev.el !== target.el || activeDrag.activeCtxZone || activeDrag.activeItemDrop) {
+        clearDragHighlights();
+        activeDrag.activeCtxZone = null;
+        activeDrag.activeItemDrop = null;
+        activeDrag.activeSectionDrop = target;
+        target.el.classList.add('drop-section');
+        if (ghostEl) {
+          ghostEl.textContent = `↳ ${target.title}: ${activeDrag.ghostBaseText}`;
+        }
+      }
+      return;
+    }
+
+    if (activeDrag.activeCtxZone || activeDrag.activeItemDrop || activeDrag.activeSectionDrop) {
       clearDragHighlights();
       activeDrag.activeCtxZone = null;
       activeDrag.activeItemDrop = null;
+      activeDrag.activeSectionDrop = null;
       if (ghostEl) ghostEl.textContent = activeDrag.ghostBaseText;
     }
   }
@@ -189,7 +255,8 @@ export function createContextDragController({ storage, getCurrentPath, onMoveCon
             rowEl,
             ghostBaseText,
             activeCtxZone: null,
-            activeItemDrop: null
+            activeItemDrop: null,
+            activeSectionDrop: null
           };
 
           rowEl?.classList.add('is-dragging');
@@ -271,7 +338,7 @@ export function createContextDragController({ storage, getCurrentPath, onMoveCon
           const snapshot = finishVisuals();
           if (!snapshot) return;
 
-          const { task, activeCtxZone, activeItemDrop } = snapshot;
+          const { task, activeCtxZone, activeItemDrop, activeSectionDrop } = snapshot;
           if (activeCtxZone && task.allowCtx) {
             await onMoveContext(task, activeCtxZone.dataset.ctxDrop || '');
           } else if (activeItemDrop && onReorderItem) {
@@ -281,6 +348,13 @@ export function createContextDragController({ storage, getCurrentPath, onMoveCon
               targetIndex: activeItemDrop.lineIndex,
               placement: activeItemDrop.placement,
               targetContext: task.allowCtx ? activeItemDrop.targetContext : undefined
+            });
+          } else if (activeSectionDrop && onMoveToSection) {
+            await onMoveToSection({
+              path: task.path,
+              srcIndex: task.lineIndex,
+              h2LineIndex: activeSectionDrop.h2LineIndex,
+              sectionTitle: activeSectionDrop.title
             });
           }
         };

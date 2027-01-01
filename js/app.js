@@ -2,9 +2,9 @@
 // Wires storage, views, modals, drag-and-drop, previews, habits UI, offline outbox & sync status.
 
 import {
-  baseName, buildVaultSummary, insertBlockIntoSection, moveBulletBlockToTarget,
-  newDailyTemplate, newMonthlyTemplate, newQtTemplate, relativeAssetHref,
-  setLineContextTag, todayStr
+  baseName, buildVaultSummary, insertBlockIntoSection, moveBulletBlockToSection,
+  moveBulletBlockToTarget, newDailyTemplate, newMonthlyTemplate, newQtTemplate,
+  relativeAssetHref, setLineContextTag, todayStr
 } from './bujo-core.js';
 import { BuJoStorage, IS_GITHUB_MODE } from './storage.js';
 import { compressImage, extractYoutubeId, generateAssetFilename } from './media.js';
@@ -161,11 +161,29 @@ async function reorderBulletItem({ path, srcIndex, targetIndex, placement, targe
   });
 }
 
+async function moveBulletToSection({ path, srcIndex, h2LineIndex, sectionTitle }) {
+  if (!path || typeof srcIndex !== 'number' || typeof h2LineIndex !== 'number') return;
+  return withFileLock(path, async () => {
+    const content = path === state.currentPath ? state.currentContent : storage.filesMap.get(path);
+    if (typeof content !== 'string') return;
+    const arr = content.split(/\r?\n/);
+    const moved = moveBulletBlockToSection(arr, srcIndex, h2LineIndex);
+    if (!moved.ok || !moved.changed) return;
+
+    const res = await persistFile(path, moved.lines.join('\n'), { commitMsg: 'bujo: move item to section' });
+    if (res && res.ok) {
+      views.renderCanvas();
+      showToast(`${sectionTitle || '섹션'}으로 이동됨`);
+    }
+  });
+}
+
 const dragCtrl = createContextDragController({
   storage,
   getCurrentPath: () => state.currentPath,
   onMoveContext: moveTaskToContext,
-  onReorderItem: reorderBulletItem
+  onReorderItem: reorderBulletItem,
+  onMoveToSection: moveBulletToSection
 });
 
 const habitsUi = createHabitsUiController({
