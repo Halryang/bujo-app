@@ -196,10 +196,10 @@ export function stripContextTag(text) {
 }
 
 export function setLineContextTag(line, ctx) {
+  // Remove only the tag itself: leading indentation (nesting) and inner spacing must survive untouched
   const base = String(line || '')
     .replace(/(?:\s+@(?:직장|집|외출|어디서나))+(?=\s*$)/g, '')
-    .replace(/(?<=\s)@(?:직장|집|외출|어디서나)(?=\s)/g, '')
-    .replace(/\s{2,}/g, ' ')
+    .replace(/(?<=\s)@(?:직장|집|외출|어디서나)\s+/g, '')
     .trimEnd();
   return ctx && CONTEXT_MAP[ctx] ? `${base} @${ctx}` : base;
 }
@@ -662,6 +662,38 @@ export function moveBulletBlockToSection(lines, srcIdx, h2LineIdx, { targetConte
 
   const changed = next.length !== lines.length || next.some((ln, idx) => ln !== lines[idx]);
   return { ok: true, changed, lines: next, newIndex, blockLength: movedBlock.length };
+}
+
+// Maps a line index taken from the rendered screen onto the latest content, which may have shifted
+// while an earlier save was still in flight. Returns -1 when the line is gone or ambiguous.
+export function resolveLineIndex(lines, lineIndex, renderedContent) {
+  if (!Array.isArray(lines) || !Number.isInteger(lineIndex) || lineIndex < 0) return -1;
+  if (typeof renderedContent !== 'string') return lineIndex < lines.length ? lineIndex : -1;
+  const rendered = renderedContent.split(/\r?\n/);
+  if (lineIndex >= rendered.length) return -1;
+  if (rendered.length === lines.length && rendered.every((ln, i) => ln === lines[i])) return lineIndex;
+  const original = rendered[lineIndex];
+  const found = lines.indexOf(original);
+  if (found < 0 || lines.indexOf(original, found + 1) >= 0) return -1;
+  return rendered.indexOf(original) === rendered.lastIndexOf(original) ? found : -1;
+}
+
+// Changes an item's @context. Only an explicit drop onto a context group (ensureTodoSection) may
+// relocate the block; otherwise the tag is edited in place so sub-bullets stay under their parent.
+export function changeBulletContext(lines, lineIndex, targetContext = '', { ensureTodoSection = false } = {}) {
+  const parsed = parseBulletLine(lines[lineIndex] || '');
+  if (!parsed) return { ok: false, reason: 'not-bullet' };
+  if (ensureTodoSection) {
+    const todoRe = /^(?:이달의\s+)?할\s*일$/;
+    const todoRange = findH2Range(lines, todoRe);
+    const inTodoSection = todoRe.test(findEnclosingH2(lines, lineIndex) || '');
+    if (todoRange && (!inTodoSection || parsed.indent.length > 0)) {
+      return moveBulletBlockToSection(lines, lineIndex, todoRange.headingIdx, { targetContext });
+    }
+  }
+  const next = lines.slice();
+  next[lineIndex] = setLineContextTag(lines[lineIndex], targetContext);
+  return { ok: true, changed: next[lineIndex] !== lines[lineIndex], lines: next };
 }
 
 export function prepareDailyReschedule({

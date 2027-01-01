@@ -52,6 +52,10 @@ export function createViewsController({
   uploadAndFormatImage,
   moveTaskToContext
 }) {
+  // Content each visible row was drawn from, so line indexes can be checked against later changes
+  let renderedContents = new Map();
+  const getRenderedContent = (path) => renderedContents.get(path);
+
   const getToday = () => todayStr() || storage.lastTreeInfo.today;
 
   function formatWeekdayKo(dateStr) {
@@ -536,6 +540,7 @@ export function createViewsController({
     const vault = getVault();
     if (!vault) return;
     const st = getState();
+    renderedContents = new Map(storage.filesMap);
     const tasks = vault.contextTasks;
     const counts = vault.contextCounts;
     const defCtx = storage.lastTreeInfo.defaultContext || '';
@@ -600,7 +605,7 @@ export function createViewsController({
           : '';
         return (
           `<div class="ctx-row${t.priority ? ' is-priority' : ''}">` +
-            `<span class="glyph ctx-draggable ${glyphCls}" data-drag-path="${escapeAttr(t.path)}" data-drag-line="${t.lineIndex}" data-drag-ctx="${escapeAttr(t.context || '')}" data-ctx-toggle-path="${escapeAttr(t.path)}" data-ctx-toggle-line="${t.lineIndex}" title="클릭: 완료 처리 · 드래그: 영역 이동">${glyph}</span>` +
+            `<span class="glyph ctx-draggable ${glyphCls}" data-drag-path="${escapeAttr(t.path)}" data-drag-line="${t.lineIndex}" data-ctx-toggle-path="${escapeAttr(t.path)}" data-ctx-toggle-line="${t.lineIndex}" title="클릭: 완료 처리 · 드래그: 영역 이동">${glyph}</span>` +
             `<div class="ctx-row-main">` +
               `<div class="ctx-row-text">${renderInline(t.cleanText, { currentPath: t.path, isGithubMode: storage.isGithubMode })}</div>` +
               `<div class="ctx-row-meta">` +
@@ -705,7 +710,7 @@ export function createViewsController({
     dragCtrl.bindContextDropZones(canvas);
     dragCtrl.bindItemDropTargets(canvas);
     dragCtrl.bindContextPopovers(canvas, async (taskPath, lineIdx, newCtx) => {
-      await moveTaskToContext({ path: taskPath, lineIndex: lineIdx, fromCtx: '__force__' }, newCtx);
+      await moveTaskToContext({ path: taskPath, lineIndex: lineIdx, renderedContent: getRenderedContent(taskPath) }, newCtx);
     });
     bindDailyMovePopovers(canvas);
 
@@ -925,7 +930,7 @@ export function createViewsController({
       );
     };
 
-    const renderBulletItemHtml = (lineIdx, b, { groupedInContext = false } = {}) => {
+    const renderBulletItemHtml = (lineIdx, b, { groupedInContext = false, parentCtx = '' } = {}) => {
       const pad = Math.min(b.indent.length * 10, 40);
       const stateCls = b.kind === 'done' ? 'done' : (b.kind === 'canceled' ? 'canceled' : '');
       const isTaskKind = b.kind === 'todo' || b.kind === 'priority' || b.kind === 'done' || b.kind === 'canceled' || b.kind === 'migrated' || b.kind === 'scheduled';
@@ -983,7 +988,7 @@ export function createViewsController({
       const canDragReorder = !st.currentReadonly && !isEmptyBullet;
       const canDragCtx = canDragReorder && isTaskKind;
       const dragAttrs = canDragReorder
-        ? ` data-drag-path="${escapeAttr(st.currentPath)}" data-drag-line="${lineIdx}" data-drag-ctx="${escapeAttr(ctxTag)}" data-drag-allow-ctx="${canDragCtx ? '1' : '0'}"`
+        ? ` data-drag-path="${escapeAttr(st.currentPath)}" data-drag-line="${lineIdx}" data-drag-allow-ctx="${canDragCtx ? '1' : '0'}"`
         : '';
       const glyphCls = `${b.cls}${canDragReorder ? ' ctx-draggable' : ''}`;
       const glyphTitle = canDragCtx
@@ -991,7 +996,7 @@ export function createViewsController({
         : (canDragReorder ? '드래그: 순서/하위 이동' : '클릭해 상태 전환');
 
       const hasActions = Boolean(!st.currentReadonly && !isEmptyBullet && (prioToggleHtml || ctxChipHtml || dailyMoveHtml || microHtml || editBtnHtml || triageHtml));
-      const inlineCtxTagHtml = (!groupedInContext && ctxTag && !isEmptyBullet && !st.currentReadonly)
+      const inlineCtxTagHtml = ((!groupedInContext || (parentCtx && ctxTag !== parentCtx)) && ctxTag && !isEmptyBullet && !st.currentReadonly)
         ? `<span class="item-inline-ctx ctx-tone ${CONTEXT_MAP[ctxTag]?.cls || ''}">@${escapeHtml(ctxTag)}</span>`
         : '';
       const moreBtnHtml = hasActions
@@ -1219,7 +1224,7 @@ export function createViewsController({
 
             const renderEntryWithChildren = (entry, grouped = false) => {
               let out = renderBulletItemHtml(entry.idx, entry.b, { groupedInContext: grouped });
-              for (const ch of entry.children) out += renderBulletItemHtml(ch.idx, ch.b, { groupedInContext: grouped });
+              for (const ch of entry.children) out += renderBulletItemHtml(ch.idx, ch.b, { groupedInContext: grouped, parentCtx: entry.ctx });
               return out;
             };
 
@@ -1300,6 +1305,7 @@ export function createViewsController({
     }
     if (lastH2Idx >= 0 && !skipQuickAddForPrevH2) html += addQuickAddAt(lines.length, lastH2SecId, lastH2Title);
     canvas.innerHTML = html;
+    renderedContents = new Map([[st.currentPath, st.currentContent]]);
 
     bindAlertBanners(canvas);
     bindCanvasInteractions(canvas);
@@ -1450,7 +1456,7 @@ export function createViewsController({
 
     if (!st.currentReadonly) {
       dragCtrl.bindContextPopovers(canvas, async (_p, lineIdx, newCtx) => {
-        await moveTaskToContext({ path: getState().currentPath, lineIndex: lineIdx, fromCtx: '__force__' }, newCtx);
+        await moveTaskToContext({ path: getState().currentPath, lineIndex: lineIdx, renderedContent: getRenderedContent(getState().currentPath) }, newCtx);
       });
     }
 
@@ -2213,6 +2219,7 @@ export function createViewsController({
     renderNav,
     renderContextsCanvas,
     renderCanvas,
+    getRenderedContent,
     updateStats,
     moveInboxItemToDaily,
     moveInboxItemToCollection,

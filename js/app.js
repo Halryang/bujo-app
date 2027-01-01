@@ -2,9 +2,9 @@
 // Wires storage, views, modals, drag-and-drop, previews, habits UI, offline outbox & sync status.
 
 import {
-  baseName, buildVaultSummary, findEnclosingH2, findH2Range, insertBlockIntoSection,
+  baseName, buildVaultSummary, changeBulletContext, insertBlockIntoSection,
   moveBulletBlockToSection, moveBulletBlockToTarget, newDailyTemplate, newMonthlyTemplate,
-  newQtTemplate, parseBulletLine, relativeAssetHref, setLineContextTag, todayStr
+  newQtTemplate, relativeAssetHref, resolveLineIndex, todayStr
 } from './bujo-core.js';
 import { BuJoStorage, IS_GITHUB_MODE } from './storage.js';
 import { compressImage, extractYoutubeId, generateAssetFilename } from './media.js';
@@ -124,6 +124,11 @@ const previewCtrl = createPreviewController({
   isPreviewEnabled: () => state.previewEnabled
 });
 
+function notifyStaleMove() {
+  views.renderCanvas();
+  showToast('방금 내용이 바뀌어 이동하지 않았습니다. 다시 시도해 주세요.');
+}
+
 async function moveTaskToContext(task, targetCtx, { ensureTodoSection = false } = {}) {
   if (!task || !task.path || typeof task.lineIndex !== 'number') return;
   const nextCtx = targetCtx || '';
@@ -132,41 +137,31 @@ async function moveTaskToContext(task, targetCtx, { ensureTodoSection = false } 
     const content = task.path === state.currentPath ? state.currentContent : storage.filesMap.get(task.path);
     if (typeof content !== 'string') return;
     const arr = content.split(/\r?\n/);
-    if (task.lineIndex < 0 || task.lineIndex >= arr.length) return;
 
-    const parsed = parseBulletLine(arr[task.lineIndex]);
-    const enclosingH2 = findEnclosingH2(arr, task.lineIndex);
-    const inTodoSection = Boolean(enclosingH2 && /^(?:이달의\s+)?할\s*일$/.test(enclosingH2));
-    const isIndented = Boolean(parsed && parsed.indent && parsed.indent.length > 0);
-    const todoRange = (ensureTodoSection || isIndented) ? findH2Range(arr, /^(?:이달의\s+)?할\s*일$/) : null;
-
-    let nextContent = null;
-    if (todoRange && (!inTodoSection || isIndented)) {
-      const moved = moveBulletBlockToSection(arr, task.lineIndex, todoRange.headingIdx, { targetContext: nextCtx });
-      if (!moved.ok || !moved.changed) return;
-      nextContent = moved.lines.join('\n');
-    } else {
-      const updatedLine = setLineContextTag(arr[task.lineIndex], nextCtx);
-      if (updatedLine === arr[task.lineIndex]) return;
-      arr[task.lineIndex] = updatedLine;
-      nextContent = arr.join('\n');
-    }
+    const lineIndex = resolveLineIndex(arr, task.lineIndex, task.renderedContent);
+    if (lineIndex < 0) { notifyStaleMove(); return; }
+    const moved = changeBulletContext(arr, lineIndex, nextCtx, { ensureTodoSection });
+    if (!moved.ok || !moved.changed) return;
+    const nextContent = moved.lines.join('\n');
 
     const res = await persistFile(task.path, nextContent, { commitMsg: `bujo: context @${nextCtx || 'none'}` });
     if (res && res.ok) {
-      showToast(nextCtx ? `@${nextCtx} 영역으로 이동됨` : '영역 태그 해제됨');
+      showToast(nextCtx ? `@${nextCtx} 영역으로 ${ensureTodoSection ? '이동' : '지정'}됨` : '영역 태그 해제됨');
       views.renderCanvas();
     }
   });
 }
 
-async function reorderBulletItem({ path, srcIndex, targetIndex, placement, targetContext }) {
+async function reorderBulletItem({ path, srcIndex, targetIndex, placement, targetContext, srcRendered, targetRendered }) {
   if (!path || typeof srcIndex !== 'number' || typeof targetIndex !== 'number') return;
   return withFileLock(path, async () => {
     const content = path === state.currentPath ? state.currentContent : storage.filesMap.get(path);
     if (typeof content !== 'string') return;
     const arr = content.split(/\r?\n/);
-    const moved = moveBulletBlockToTarget(arr, srcIndex, targetIndex, placement, { targetContext });
+    const srcLine = resolveLineIndex(arr, srcIndex, srcRendered);
+    const targetLine = resolveLineIndex(arr, targetIndex, targetRendered);
+    if (srcLine < 0 || targetLine < 0) { notifyStaleMove(); return; }
+    const moved = moveBulletBlockToTarget(arr, srcLine, targetLine, placement, { targetContext });
     if (!moved.ok || !moved.changed) return;
 
     const res = await persistFile(path, moved.lines.join('\n'), { commitMsg: 'bujo: reorder item' });
@@ -177,13 +172,16 @@ async function reorderBulletItem({ path, srcIndex, targetIndex, placement, targe
   });
 }
 
-async function moveBulletToSection({ path, srcIndex, h2LineIndex, sectionTitle }) {
+async function moveBulletToSection({ path, srcIndex, h2LineIndex, sectionTitle, srcRendered, targetRendered }) {
   if (!path || typeof srcIndex !== 'number' || typeof h2LineIndex !== 'number') return;
   return withFileLock(path, async () => {
     const content = path === state.currentPath ? state.currentContent : storage.filesMap.get(path);
     if (typeof content !== 'string') return;
     const arr = content.split(/\r?\n/);
-    const moved = moveBulletBlockToSection(arr, srcIndex, h2LineIndex);
+    const srcLine = resolveLineIndex(arr, srcIndex, srcRendered);
+    const h2Line = resolveLineIndex(arr, h2LineIndex, targetRendered);
+    if (srcLine < 0 || h2Line < 0) { notifyStaleMove(); return; }
+    const moved = moveBulletBlockToSection(arr, srcLine, h2Line);
     if (!moved.ok || !moved.changed) return;
 
     const res = await persistFile(path, moved.lines.join('\n'), { commitMsg: 'bujo: move item to section' });
@@ -197,6 +195,7 @@ async function moveBulletToSection({ path, srcIndex, h2LineIndex, sectionTitle }
 const dragCtrl = createContextDragController({
   storage,
   getCurrentPath: () => state.currentPath,
+  getRenderedContent: (path) => views.getRenderedContent(path),
   onMoveContext: moveTaskToContext,
   onReorderItem: reorderBulletItem,
   onMoveToSection: moveBulletToSection
