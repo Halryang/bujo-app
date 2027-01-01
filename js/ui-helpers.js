@@ -213,17 +213,17 @@ export function bindDialogEvents() {
 // ============================================================
 const loadedFonts = new Set(['sans']);
 const FONT_STYLES = {
-  maru: {
+  gangwon: {
     css: `
-      @font-face { font-family: 'MaruBuri'; font-weight: 400; font-display: swap; src: url('https://hangeul.pstatic.net/hangeul_static/webfont/MaruBuri/MaruBuri-Regular.woff2') format('woff2'); }
-      @font-face { font-family: 'MaruBuri'; font-weight: 600; font-display: swap; src: url('https://hangeul.pstatic.net/hangeul_static/webfont/MaruBuri/MaruBuri-SemiBold.woff2') format('woff2'); }
-      @font-face { font-family: 'MaruBuri'; font-weight: 700; font-display: swap; src: url('https://hangeul.pstatic.net/hangeul_static/webfont/MaruBuri/MaruBuri-Bold.woff2') format('woff2'); }
+      @font-face { font-family: 'GangwonEduModu'; font-weight: 400; font-style: normal; font-display: swap; src: url('https://cdn.jsdelivr.net/gh/fonts-archive/GangwonEduModu/GangwonEduModu-Light.woff2') format('woff2'); }
+      @font-face { font-family: 'GangwonEduModu'; font-weight: 700; font-style: normal; font-display: swap; src: url('https://cdn.jsdelivr.net/gh/fonts-archive/GangwonEduModu/GangwonEduModu-Bold.woff2') format('woff2'); }
     `
   },
   gowun: { href: 'https://fonts.googleapis.com/css2?family=Gowun+Batang:wght@400;700&display=swap' },
   serif: { href: 'https://fonts.googleapis.com/css2?family=Noto+Serif+KR:wght@400;500;600&display=swap' },
   mono:  { href: 'https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&display=swap' }
 };
+const VALID_FONTS = new Set(['sans', 'gangwon', 'gowun', 'serif', 'mono']);
 
 export function ensureFontLoaded(fontKey) {
   if (loadedFonts.has(fontKey) || !FONT_STYLES[fontKey]) return;
@@ -242,15 +242,16 @@ export function ensureFontLoaded(fontKey) {
 }
 
 export function applyFont(f) {
-  ensureFontLoaded(f);
-  document.body.classList.remove('font-maru', 'font-gowun', 'font-serif', 'font-mono');
-  if (f === 'maru')  document.body.classList.add('font-maru');
-  if (f === 'gowun') document.body.classList.add('font-gowun');
-  if (f === 'serif') document.body.classList.add('font-serif');
-  if (f === 'mono')  document.body.classList.add('font-mono');
-  document.querySelectorAll('[data-font]').forEach((b) => b.classList.toggle('active', b.dataset.font === f));
+  const next = VALID_FONTS.has(f) ? f : 'sans';
+  ensureFontLoaded(next);
+  document.body.classList.remove('font-gangwon', 'font-gowun', 'font-serif', 'font-mono');
+  if (next === 'gangwon') document.body.classList.add('font-gangwon');
+  if (next === 'gowun')   document.body.classList.add('font-gowun');
+  if (next === 'serif')   document.body.classList.add('font-serif');
+  if (next === 'mono')    document.body.classList.add('font-mono');
+  document.querySelectorAll('[data-font]').forEach((b) => b.classList.toggle('active', b.dataset.font === next));
   try {
-    localStorage.setItem('bw_font', f);
+    localStorage.setItem('bw_font', next);
   } catch (err) {
     console.debug('[ui] persist font failed:', err);
   }

@@ -83,7 +83,7 @@ body.dark {
   --bw-sun-bg: rgba(240, 106, 106, 0.055);
 }
 
-body.font-maru  { --bw-font: 'MaruBuri', 'Noto Serif KR', Georgia, serif; }
+body.font-gangwon { --bw-font: 'GangwonEduModu', var(--bw-ui-font); }
 body.font-gowun { --bw-font: 'Gowun Batang', 'Noto Serif KR', Georgia, serif; }
 body.font-serif { --bw-font: 'Noto Serif KR', Georgia, serif; }
 body.font-mono  { --bw-font: 'IBM Plex Mono', Consolas, var(--bw-ui-font), monospace; }
