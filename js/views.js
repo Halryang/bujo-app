@@ -1531,23 +1531,39 @@ export function createViewsController({
       const curDailyMatch = curState.currentPath.match(/^bujo\/daily\/(\d{4}-\d{2}-\d{2})\.md$/i);
       const curDailyDate = curDailyMatch ? curDailyMatch[1] : '';
 
-      // Non-daily document or empty placeholder: fast single-input inline edit
+      const autoResizeInlineTextarea = (ta) => {
+        if (!ta) return;
+        ta.style.height = 'auto';
+        const nextH = ta.scrollHeight > 0 ? ta.scrollHeight : 32;
+        ta.style.height = `${nextH}px`;
+      };
+
+      // Non-daily document or empty placeholder: auto-wrapping inline edit
       if (!curDailyDate || !b.text.trim()) {
-        const inp = document.createElement('input');
+        const inp = document.createElement('textarea');
         inp.className = 'inline-edit';
+        inp.rows = 1;
         inp.value = b.text;
         el.replaceWith(inp);
+        autoResizeInlineTextarea(inp);
+        inp.addEventListener('input', () => autoResizeInlineTextarea(inp));
+        inp.addEventListener('click', (ev) => ev.stopPropagation());
+        inp.addEventListener('dblclick', (ev) => ev.stopPropagation());
         inp.focus(); inp.select();
         let saved = false;
         const commit = async () => {
           if (saved) return; saved = true;
-          const nextLine = formatBulletLine(b, { text: inp.value });
+          const nextLine = formatBulletLine(b, { text: inp.value.replace(/\r?\n/g, ' ') });
           if (nextLine === arr[idx]) { renderCanvas(); return; }
           arr[idx] = nextLine;
           await saveNow(arr.join('\n'));
           renderCanvas();
         };
-        inp.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') commit(); if (ev.key === 'Escape') { saved = true; renderCanvas(); } });
+        inp.addEventListener('keydown', (ev) => {
+          if (ev.isComposing) return;
+          if (ev.key === 'Enter' && !ev.shiftKey) { ev.preventDefault(); commit(); }
+          if (ev.key === 'Escape') { ev.preventDefault(); saved = true; renderCanvas(); }
+        });
         inp.addEventListener('blur', commit);
         return;
       }
@@ -1575,7 +1591,7 @@ export function createViewsController({
       ];
 
       box.innerHTML =
-        `<input type="text" class="inline-edit item-edit-text" autocomplete="off" />` +
+        `<textarea class="inline-edit item-edit-text" rows="1" autocomplete="off"></textarea>` +
         `<div class="item-edit-date-row">` +
           `<span class="item-edit-date-lbl">📅 날짜</span>` +
           `<div class="item-edit-chips">` +
@@ -1606,6 +1622,8 @@ export function createViewsController({
 
       textInp.value = b.text;
       el.replaceWith(box);
+      autoResizeInlineTextarea(textInp);
+      textInp.addEventListener('input', () => autoResizeInlineTextarea(textInp));
       box.addEventListener('click', (e) => e.stopPropagation());
       box.addEventListener('dblclick', (e) => e.stopPropagation());
 
@@ -1666,7 +1684,7 @@ export function createViewsController({
           srcPath: curState.currentPath,
           lineIndex: idx,
           targetDate,
-          editedText: textInp.value,
+          editedText: textInp.value.replace(/\r?\n/g, ' '),
           keepTrace: Boolean(traceChk?.checked)
         });
         if (!res?.ok) {
@@ -1680,7 +1698,8 @@ export function createViewsController({
       saveBtn?.addEventListener('click', (e) => { e.stopPropagation(); void commit(); });
       cancelBtn?.addEventListener('click', (e) => { e.stopPropagation(); cancel(); });
       textInp.addEventListener('keydown', (ev) => {
-        if (ev.key === 'Enter') { ev.preventDefault(); void commit(); }
+        if (ev.isComposing) return;
+        if (ev.key === 'Enter' && !ev.shiftKey) { ev.preventDefault(); void commit(); }
         else if (ev.key === 'Escape') { ev.preventDefault(); cancel(); }
       });
       dateInp?.addEventListener('keydown', (ev) => {
@@ -1695,7 +1714,7 @@ export function createViewsController({
     canvas.querySelectorAll('[data-edit-line]').forEach((el) => {
       const item = el.closest('.item');
       el.addEventListener('click', (e) => {
-        if (e.target.closest('a, button, img, input')) return;
+        if (e.target.closest('a, button, img, input, textarea')) return;
         if (item && item.classList.contains('is-empty')) {
           e.stopPropagation();
           startBulletInlineEdit(el);
