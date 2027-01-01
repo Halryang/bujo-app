@@ -322,6 +322,75 @@ export function formatBulletLine(b, overrides = {}) {
   }
 }
 
+export function stripLeadingListMarker(text) {
+  let s = String(text || '').trim();
+  if (!s) return '';
+  // BuJo / Markdown checkbox or symbol bullets
+  s = s.replace(/^-\s*\[[ xX~]\](?:\s+(?:[*•><](?:\s+|$))?|$)/, '');
+  s = s.replace(/^-\s*`[○–*><]`(?:\s+|$)/, '');
+  s = s.replace(/^-\s*[○–](?:\s+|$)/, '');
+  // Generic pasted bullets, checkboxes, or numbered lists (requires whitespace or end-of-line so dates like 2027.03.01 stay intact)
+  s = s.replace(/^(?:[-•·▪▫–—☐□○✓✔*]|\d+[.)])(?:\s+|$)/, '');
+  return s.trim();
+}
+
+export function parseMultilineQuickItems(rawText) {
+  const lines = String(rawText || '').split(/\r?\n/);
+  const rawItems = [];
+  for (const raw of lines) {
+    if (!raw.trim()) continue;
+    const m = raw.match(/^([ \t]*)(.*)$/);
+    const indentLen = m[1].replace(/\t/g, '  ').length;
+    const text = stripLeadingListMarker(m[2]);
+    if (!text) continue;
+    rawItems.push({ indentLen, text });
+  }
+  if (!rawItems.length) return [];
+
+  const minIndent = Math.min(...rawItems.map((it) => it.indentLen));
+  let prevLevel = 0;
+  return rawItems.map((it, idx) => {
+    const relLen = Math.max(0, it.indentLen - minIndent);
+    const rawLevel = Math.floor(relLen / 2);
+    const level = idx === 0 ? 0 : Math.min(rawLevel, prevLevel + 1, 3);
+    prevLevel = level;
+    return { indent: '  '.repeat(level), text: it.text };
+  });
+}
+
+export function formatMultilineQuickEntries(itemsOrText, { sym = 'todo', ctx = 'none', repeat = '' } = {}) {
+  const items = typeof itemsOrText === 'string'
+    ? parseMultilineQuickItems(itemsOrText)
+    : (Array.isArray(itemsOrText) ? itemsOrText : []);
+  const prefixMap = {
+    todo: '- [ ] ',
+    priority: '- [ ] * ',
+    event: '- `○` ',
+    note: '- `–` '
+  };
+
+  const out = [];
+  for (const item of items) {
+    const text = String(item?.text || '').trim();
+    if (!text) continue;
+    const indent = String(item?.indent || '');
+    const isChild = indent.length > 0;
+    const effSym = isChild ? ((sym === 'event' || sym === 'note') ? 'note' : 'todo') : sym;
+    const prefix = prefixMap[effSym] || '- [ ] ';
+    let line = text;
+    if (!isChild && (effSym === 'todo' || effSym === 'priority')) {
+      if (ctx && ctx !== 'none' && CONTEXT_MAP[ctx] && !extractContextTag(line)) {
+        line = `${line} @${ctx}`;
+      }
+      if (repeat && !parseRepeatTag(line)) {
+        line = `${line} #${repeat}`;
+      }
+    }
+    out.push(`${indent}${prefix}${line}`);
+  }
+  return out;
+}
+
 export function cycleBulletLine(line) {
   const b = parseBulletLine(line);
   if (!b) return line;

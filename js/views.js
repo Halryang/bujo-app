@@ -2,11 +2,11 @@
 
 import {
   CONTEXT_MAP, addDaysStr, baseName, detectNaturalDate, escapeAttr, escapeHtml,
-  extractBulletBlock, extractContextTag, formatBulletLine,
+  extractBulletBlock, extractContextTag, formatBulletLine, formatMultilineQuickEntries,
   getOrderedContextKeys, insertBlockIntoSection, isValidDateStr, newDailyTemplate,
-  nextMondayStr, parseBulletLine, parseFrontmatter, prepareDailyReschedule,
-  resolveRelativePath, setBulletStatusAndMove, setLineContextTag, sortPriorityFirst,
-  stripContextTag, todayStr, togglePriorityLine
+  nextMondayStr, parseBulletLine, parseFrontmatter, parseMultilineQuickItems,
+  prepareDailyReschedule, resolveRelativePath, setBulletStatusAndMove,
+  setLineContextTag, sortPriorityFirst, stripContextTag, todayStr, togglePriorityLine
 } from './bujo-core.js';
 import {
   buildContextChipHtml, buildPreviewListHtml, findHtmlCommentEndLine,
@@ -578,7 +578,7 @@ export function createViewsController({
       }).join('') : `<div class="ctx-empty">${st.ctxPriorityOnly ? '중요 표시된 할 일이 없습니다.' : '할 일이 없습니다.'}</div>`;
 
       const quickAdd = def
-        ? `<div class="ctx-quick-add"><span style="color:${dot};font-weight:600">+</span><button type="button" class="ctx-add-prio" data-ctx-add-prio="${key}" aria-pressed="false" title="중요 할 일(*)로 추가 전환">☆</button><input data-ctx-add="${key}" placeholder="${def.label} 할 일 추가 후 Enter (오늘 데일리에 저장)..." /></div>`
+        ? `<div class="ctx-quick-add"><span style="color:${dot};font-weight:600">+</span><button type="button" class="ctx-add-prio" data-ctx-add-prio="${key}" aria-pressed="false" title="중요 할 일(*)로 추가 전환">☆</button><textarea class="ctx-add-input" data-ctx-add="${key}" rows="1" placeholder="${def.label} 할 일 추가 (줄바꿈으로 여러 항목)..."></textarea><button type="button" class="add-submit-btn ctx-add-submit" data-ctx-submit="${key}">추가</button></div>`
         : '';
 
       cardsHtml +=
@@ -682,23 +682,89 @@ export function createViewsController({
       });
     });
 
+    const isTouchOnlyInput = () => Boolean(
+      window.matchMedia &&
+      window.matchMedia('(pointer: coarse)').matches &&
+      !window.matchMedia('(pointer: fine)').matches
+    );
+
+    const resizeCtxTextarea = (ta) => {
+      if (!ta) return;
+      ta.style.height = 'auto';
+      const nextH = ta.scrollHeight > 0 ? Math.min(ta.scrollHeight, 140) : 24;
+      ta.style.height = `${nextH}px`;
+    };
+
     canvas.querySelectorAll('[data-ctx-add]').forEach((inp) => {
-      inp.addEventListener('keydown', async (e) => {
-        if (e.key === 'Enter' && inp.value.trim()) {
+      let submitting = false;
+      const wrap = inp.closest('.ctx-quick-add');
+      const submitBtn = wrap?.querySelector('[data-ctx-submit]');
+
+      const syncCtxSubmitLabel = () => {
+        if (!submitBtn) return;
+        const count = parseMultilineQuickItems(inp.value).length;
+        submitBtn.textContent = count >= 2 ? `${count}건 추가` : '추가';
+      };
+
+      const submitCtxInput = async () => {
+        if (submitting) return;
+        const parsedItems = parseMultilineQuickItems(inp.value);
+        if (!parsedItems.length) return;
+        submitting = true;
+        try {
           const ctxKey = inp.dataset.ctxAdd;
-          const prioBtn = inp.closest('.ctx-quick-add')?.querySelector('.ctx-add-prio');
+          const prioBtn = wrap?.querySelector('.ctx-add-prio');
           const isPrio = Boolean(prioBtn && prioBtn.classList.contains('active'));
           const today = getToday();
-          const line = setLineContextTag(`- [ ] ${isPrio ? '* ' : ''}${inp.value.trim()}`, ctxKey);
-          const r = await appendEntryToFile(`bujo/daily/${today}.md`, [line], {
+          const hasUrl = parsedItems.some((it) => isSingleHttpUrl(it.text));
+          if (hasUrl) showToast('링크 제목 자동 변환 중...');
+          const resolvedItems = await Promise.all(parsedItems.map(async (it) => {
+            if (isSingleHttpUrl(it.text)) {
+              const resolved = await resolveSmartLink(it.text, storage);
+              return { indent: it.indent, text: resolved.markdown };
+            }
+            return it;
+          }));
+          const mdLines = formatMultilineQuickEntries(resolvedItems, {
+            sym: isPrio ? 'priority' : 'todo',
+            ctx: ctxKey
+          });
+          if (!mdLines.length) return;
+          const r = await appendEntryToFile(`bujo/daily/${today}.md`, mdLines, {
             secRegex: /^할\s*일$/, fallbackHeading: '## 할 일',
             createTemplateFn: () => newDailyTemplate(today)
           });
           if (r.ok) {
             inp.value = '';
-            showToast(`오늘 데일리에 @${ctxKey}${isPrio ? ' 중요' : ''} 항목 추가됨`);
+            resizeCtxTextarea(inp);
+            syncCtxSubmitLabel();
+            const countLabel = resolvedItems.length >= 2 ? ` ${resolvedItems.length}건` : ' 항목';
+            showToast(`오늘 데일리에 @${ctxKey}${isPrio ? ' 중요' : ''}${countLabel} 추가됨`);
             renderContextsCanvas();
           }
+        } finally {
+          submitting = false;
+        }
+      };
+
+      inp.addEventListener('input', () => {
+        resizeCtxTextarea(inp);
+        syncCtxSubmitLabel();
+      });
+      submitBtn?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        void submitCtxInput();
+      });
+      inp.addEventListener('keydown', async (e) => {
+        if (e.isComposing) return;
+        if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+          e.preventDefault();
+          await submitCtxInput();
+          return;
+        }
+        if (e.key === 'Enter' && !e.shiftKey && !e.altKey && !isTouchOnlyInput()) {
+          e.preventDefault();
+          await submitCtxInput();
         }
       });
     });
@@ -802,7 +868,7 @@ export function createViewsController({
           `<button type="button" class="sym-pick" data-sym="todo" title="기호 변경 (• / * / ○ / –)">•</button>` +
           `<button type="button" class="ctx-add-pick" data-add-ctx="none" title="영역 직접 선택">영역</button>` +
           datePickerHtml +
-          `<input class="add-input" placeholder="새 항목 또는 URL 입력 후 Enter..." />` +
+          `<textarea class="add-input" rows="1" placeholder="새 항목 입력 (줄바꿈으로 여러 항목 · URL 가능)"></textarea>` +
           `<button type="button" class="add-submit-btn" data-row-submit="1" title="항목 추가">추가</button>` +
           `<button type="button" class="add-tool-btn" data-row-link="1" title="스마트 링크/유튜브 추가">🔗</button>` +
           `<button type="button" class="add-tool-btn" data-row-img="1" title="이미지 첨부 (자동 WebP 압축)">🖼️</button>` +
@@ -1314,7 +1380,13 @@ export function createViewsController({
         if (willOpen) {
           row.classList.remove('collapsed');
           const inp = row.querySelector('.add-input');
-          setTimeout(() => inp?.focus(), 20);
+          setTimeout(() => {
+            if (inp) {
+              inp.style.height = 'auto';
+              if (inp.scrollHeight > 0) inp.style.height = `${Math.min(inp.scrollHeight, 160)}px`;
+              inp.focus();
+            }
+          }, 20);
         }
       });
     });
@@ -1811,45 +1883,83 @@ export function createViewsController({
         dateInp?.addEventListener('change', onAddDatePick);
       }
 
-      const insertAtRow = async (rawLine, symKey = 'todo') => {
+      let submitting = false;
+      const isTouchOnlyInput = () => Boolean(
+        window.matchMedia &&
+        window.matchMedia('(pointer: coarse)').matches &&
+        !window.matchMedia('(pointer: fine)').matches
+      );
+
+      const resizeRowTextarea = () => {
+        if (!inp) return;
+        inp.style.height = 'auto';
+        const nextH = inp.scrollHeight > 0 ? Math.min(inp.scrollHeight, 160) : 26;
+        inp.style.height = `${nextH}px`;
+      };
+
+      const syncRowSubmitLabel = () => {
+        if (!submitBtn) return;
+        const count = parseMultilineQuickItems(inp.value).length;
+        submitBtn.textContent = count >= 2 ? `${count}건 추가` : '추가';
+      };
+
+      const insertAtRow = async (rawLines, symKey = 'todo') => {
+        const linesToInsert = Array.isArray(rawLines) ? rawLines : [rawLines];
+        if (!linesToInsert.length) return;
         if (curDailyDate && targetAddDate && targetAddDate !== curDailyDate) {
           const dstPath = `bujo/daily/${targetAddDate}.md`;
           const secRegex = symKey === 'event' ? /^일정\s*·\s*핵심$/ : (symKey === 'note' ? /^메모(?:\s*·\s*회고)?$/ : /^할\s*일$/);
           const fallbackHeading = symKey === 'event' ? '## 일정 · 핵심' : (symKey === 'note' ? '## 메모 · 회고' : '## 할 일');
-          const res = await appendEntryToFile(dstPath, [rawLine], {
+          const res = await appendEntryToFile(dstPath, linesToInsert, {
             secRegex,
             fallbackHeading,
             createTemplateFn: () => newDailyTemplate(targetAddDate)
           });
           if (res?.ok) {
             inp.value = '';
+            resizeRowTextarea();
+            syncRowSubmitLabel();
             updateAddDateSuggestion();
-            showToast(`${targetAddDate} ${formatWeekdayKo(targetAddDate)}에 추가됨`, '열기', () => openFile(dstPath));
+            const cntSuffix = linesToInsert.length >= 2 ? ` ${linesToInsert.length}건` : '';
+            showToast(`${targetAddDate} ${formatWeekdayKo(targetAddDate)}에${cntSuffix} 추가됨`, '열기', () => openFile(dstPath));
           }
           return;
         }
         let insertAt = Number(row.dataset.insert);
         const arr = getState().currentContent.split(/\r?\n/);
         while (insertAt > 0 && arr[insertAt - 1].trim() === '') insertAt--;
-        arr.splice(insertAt, 0, rawLine);
+        arr.splice(insertAt, 0, ...linesToInsert);
         await saveNow(arr.join('\n'));
         renderCanvas();
+        if (linesToInsert.length >= 2) {
+          showToast(`${linesToInsert.length}건 추가되었습니다.`);
+        }
       };
 
       const submitRowInput = async () => {
-        if (!inp.value.trim()) return;
-        let entry = inp.value.trim();
-        const sym = syms[sIdx];
-        if (isSingleHttpUrl(entry)) {
-          showToast('링크 제목 자동 변환 중...');
-          const resolved = await resolveSmartLink(entry, storage);
-          entry = resolved.markdown;
+        if (submitting) return;
+        const parsedItems = parseMultilineQuickItems(inp.value);
+        if (!parsedItems.length) return;
+        submitting = true;
+        try {
+          const sym = syms[sIdx];
+          const hasUrl = parsedItems.some((it) => isSingleHttpUrl(it.text));
+          if (hasUrl) showToast('링크 제목 자동 변환 중...');
+          const resolvedItems = await Promise.all(parsedItems.map(async (it) => {
+            if (isSingleHttpUrl(it.text)) {
+              const resolved = await resolveSmartLink(it.text, storage);
+              return { indent: it.indent, text: resolved.markdown };
+            }
+            return it;
+          }));
+          const mdLines = formatMultilineQuickEntries(resolvedItems, {
+            sym: sym.key,
+            ctx: addCtxModes[cIdx].key
+          });
+          await insertAtRow(mdLines, sym.key);
+        } finally {
+          submitting = false;
         }
-        if ((sym.key === 'todo' || sym.key === 'priority') && !extractContextTag(entry)) {
-          const mode = addCtxModes[cIdx].key;
-          if (mode && mode !== 'none') entry = `${entry} @${mode}`;
-        }
-        await insertAtRow(sym.md + entry, sym.key);
       };
 
       closeBtn?.addEventListener('click', (e) => {
@@ -1893,6 +2003,8 @@ export function createViewsController({
         showToast('링크 제목 조회 중...');
         const resolved = await resolveSmartLink(raw.trim(), storage);
         inp.value = resolved.markdown;
+        resizeRowTextarea();
+        syncRowSubmitLabel();
         inp.focus();
         showToast(`제목 변환됨: ${resolved.title.slice(0, 36)}`);
       });
@@ -1911,14 +2023,24 @@ export function createViewsController({
         });
       });
 
-      inp.addEventListener('input', updateAddDateSuggestion);
+      inp.addEventListener('input', () => {
+        updateAddDateSuggestion();
+        resizeRowTextarea();
+        syncRowSubmitLabel();
+      });
       inp.addEventListener('keydown', async (e) => {
+        if (e.isComposing) return;
         if (e.key === 'Escape') {
           row.classList.add('collapsed');
           if (suggestBox) { suggestBox.style.display = 'none'; suggestBox.innerHTML = ''; }
           return;
         }
-        if (e.key === 'Enter' && inp.value.trim()) {
+        if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+          e.preventDefault();
+          await submitRowInput();
+          return;
+        }
+        if (e.key === 'Enter' && !e.shiftKey && !e.altKey && !isTouchOnlyInput()) {
           e.preventDefault();
           await submitRowInput();
         }

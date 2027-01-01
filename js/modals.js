@@ -3,11 +3,11 @@
 
 import {
   CONTEXT_MAP, addCollectionLinkToIndex, addDaysStr, addMonthsStr, baseName,
-  detectNaturalDate, escapeAttr, escapeHtml, extractBulletBlock, extractContextTag,
-  formatBulletLine, insertBlockIntoSection, isValidDateStr, newCollectionTemplate,
-  newDailyTemplate, newInboxTemplate, newMonthlyTemplate, parseBulletLine,
-  parseRepeatTag, relativeAssetHref, searchVault, setBulletStatusAndMove,
-  slugifyFilename, todayStr
+  detectNaturalDate, escapeAttr, escapeHtml, extractBulletBlock,
+  formatBulletLine, formatMultilineQuickEntries, insertBlockIntoSection, isValidDateStr,
+  newCollectionTemplate, newDailyTemplate, newInboxTemplate, newMonthlyTemplate,
+  parseBulletLine, parseMultilineQuickItems, parseRepeatTag, relativeAssetHref,
+  searchVault, setBulletStatusAndMove, slugifyFilename, todayStr
 } from './bujo-core.js';
 import {
   compressImage, extractYoutubeId, generateAssetFilename,
@@ -385,15 +385,32 @@ export function createModalsController({
     syncQuickDailyDateUI();
   }
 
+  function autoResizeQuickTextarea() {
+    const ta = document.getElementById('qContentInput');
+    if (!ta) return;
+    ta.style.height = 'auto';
+    const nextH = ta.scrollHeight > 0 ? Math.min(Math.max(ta.scrollHeight, 82), 240) : 82;
+    ta.style.height = `${nextH}px`;
+  }
+
+  function syncComposeSubmitLabel() {
+    const submitBtn = document.getElementById('btnComposeSubmit');
+    if (!submitBtn || submitBtn.disabled) return;
+    if (composeTab === 'note') {
+      submitBtn.textContent = '만들기';
+      return;
+    }
+    const ta = document.getElementById('qContentInput');
+    const count = parseMultilineQuickItems(ta ? ta.value : '').length;
+    submitBtn.textContent = count >= 2 ? `${count}건 저장` : '저장';
+  }
+
   function setComposeTab(tab) {
     composeTab = tab;
     document.querySelectorAll('[data-compose-tab]').forEach((b) => b.classList.toggle('active', b.dataset.composeTab === tab));
     document.getElementById('composeQuickPane').style.display = tab === 'quick' ? '' : 'none';
     document.getElementById('composeNotePane').style.display = tab === 'note' ? '' : 'none';
-    const submitBtn = document.getElementById('btnComposeSubmit');
-    if (submitBtn && !submitBtn.disabled) {
-      submitBtn.textContent = tab === 'note' ? '만들기' : '저장';
-    }
+    syncComposeSubmitLabel();
   }
 
   function renderComposeAttachments(tab) {
@@ -465,6 +482,8 @@ export function createModalsController({
     setComposeTab(tab);
     document.getElementById('composeModal').classList.add('open');
     setTimeout(() => {
+      autoResizeQuickTextarea();
+      syncComposeSubmitLabel();
       (tab === 'quick' ? document.getElementById('qContentInput') : document.getElementById('nTitleInput')).focus();
     }, 40);
   }
@@ -507,6 +526,10 @@ export function createModalsController({
       ta.value = (val ? val + '\n' : '') + res.markdown;
     }
     st.textContent = `변환됨: ${res.title.slice(0, 32)}`;
+    if (textareaId === 'qContentInput') {
+      autoResizeQuickTextarea();
+      syncComposeSubmitLabel();
+    }
     if (textareaId === 'qContentInput' && res.type === 'youtube') {
       const sel = document.getElementById('qTargetSelect');
       if (Array.from(sel.options).some((o) => o.value === 'bujo/collections/watch-list.md')) {
@@ -704,7 +727,17 @@ export function createModalsController({
     document.getElementById('qDateInput')?.addEventListener('input', onQuickDateInputChanged);
     document.getElementById('qDateInput')?.addEventListener('change', onQuickDateInputChanged);
 
-    document.getElementById('qContentInput')?.addEventListener('input', updateQuickDateSuggestion);
+    document.getElementById('qContentInput')?.addEventListener('input', () => {
+      updateQuickDateSuggestion();
+      autoResizeQuickTextarea();
+      syncComposeSubmitLabel();
+    });
+    document.getElementById('qContentInput')?.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !e.isComposing) {
+        e.preventDefault();
+        document.getElementById('btnComposeSubmit')?.click();
+      }
+    });
     document.getElementById('qDateSuggest')?.addEventListener('click', (e) => {
       const btn = e.target.closest('[data-apply-suggest-date]');
       if (!btn) return;
@@ -774,26 +807,23 @@ export function createModalsController({
           }
           const targetPath = getEffectiveQuickTargetPath();
           const dailyMatch = targetPath.match(/^bujo\/daily\/(\d{4}-\d{2}-\d{2})\.md$/);
-          let text = document.getElementById('qContentInput').value.trim();
-          if (!text && !qAttachments.length) { showToast('내용이나 이미지를 입력해 주세요.'); return; }
+          const rawInput = document.getElementById('qContentInput').value;
+          const parsedItems = parseMultilineQuickItems(rawInput);
+          if (!parsedItems.length && !qAttachments.length) { showToast('내용이나 이미지를 입력해 주세요.'); return; }
 
-          if (isSingleHttpUrl(text)) {
-            const resolved = await resolveSmartLink(text, storage);
-            text = resolved.markdown;
-          }
+          const resolvedItems = await Promise.all(parsedItems.map(async (item) => {
+            if (isSingleHttpUrl(item.text)) {
+              const resolved = await resolveSmartLink(item.text, storage);
+              return { indent: item.indent, text: resolved.markdown };
+            }
+            return item;
+          }));
 
-          const mdLines = [];
-          if (text) {
-            const prefix = { todo: '- [ ] ', priority: '- [ ] * ', event: '- `○` ', note: '- `–` ' }[qSym] || '- [ ] ';
-            let line = text;
-            if ((qSym === 'todo' || qSym === 'priority') && !extractContextTag(line)) {
-              if (qCtx && qCtx !== 'none') line = `${line} @${qCtx}`;
-            }
-            if ((qSym === 'todo' || qSym === 'priority') && qRepeat && !parseRepeatTag(line)) {
-              line = `${line} #${qRepeat}`;
-            }
-            mdLines.push(prefix + line);
-          }
+          const mdLines = formatMultilineQuickEntries(resolvedItems, {
+            sym: qSym,
+            ctx: qCtx,
+            repeat: qRepeat
+          });
 
           for (const att of qAttachments) {
             const up = await storage.uploadAsset({ base64: att.base64, filename: att.filename, dir: `bujo/assets/${ymNow}` });
@@ -816,13 +846,16 @@ export function createModalsController({
           });
           if (res.ok) {
             closeComposeModal();
+            const addedCount = resolvedItems.length;
             const savedLabel = res.queued
-              ? '오프라인 대기열에 저장되었습니다.'
+              ? (addedCount >= 2 ? `오프라인 대기열에 ${addedCount}건 저장되었습니다.` : '오프라인 대기열에 저장되었습니다.')
               : (dailyMatch
                 ? (dailyMatch[1] === today
-                  ? '오늘 데일리에 저장되었습니다.'
-                  : `${dailyMatch[1]} ${formatWeekdayKo(dailyMatch[1])}에 저장되었습니다.`)
-                : '기록이 저장되었습니다.');
+                  ? (addedCount >= 2 ? `오늘 데일리에 ${addedCount}건 저장되었습니다.` : '오늘 데일리에 저장되었습니다.')
+                  : (addedCount >= 2
+                    ? `${dailyMatch[1]} ${formatWeekdayKo(dailyMatch[1])}에 ${addedCount}건 저장되었습니다.`
+                    : `${dailyMatch[1]} ${formatWeekdayKo(dailyMatch[1])}에 저장되었습니다.`))
+                : (addedCount >= 2 ? `${addedCount}건이 저장되었습니다.` : '기록이 저장되었습니다.'));
             showToast(savedLabel, '열기', () => openFile(targetPath));
             const st = getState();
             if (st.currentPath === targetPath) renderCanvas();
@@ -896,7 +929,7 @@ export function createModalsController({
         }
       } finally {
         btn.disabled = false;
-        btn.textContent = composeTab === 'note' ? '만들기' : '저장';
+        syncComposeSubmitLabel();
       }
     });
 

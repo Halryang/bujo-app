@@ -604,7 +604,8 @@ pre.md-codeblock code { font-family: inherit; background: none; padding: 0; }
 .sym-pick.is-priority { color: var(--bw-red); }
 .add-input {
   flex: 1; min-width: 0; border: none; outline: none; background: transparent; color: var(--bw-text);
-  font-family: var(--bw-font); font-size: 14.5px; line-height: 1.8;
+  font-family: var(--bw-font); font-size: 14.5px; line-height: 1.55;
+  resize: none; overflow-y: auto; max-height: 160px; padding: 3px 0; display: block;
 }
 .add-input::placeholder { color: var(--bw-syntax); }
 .add-tool-btn {
@@ -828,7 +829,13 @@ body.ctx-dragging .ctx-drag-dock { opacity: 1; pointer-events: auto; transform: 
 }
 .ctx-add-prio:hover { background: var(--bw-prio-bg); color: var(--bw-red); }
 .ctx-add-prio.active { background: var(--bw-prio-bg); border-color: var(--bw-prio-bd); color: var(--bw-red); }
-.ctx-quick-add input { flex: 1; min-width: 0; border: none; outline: none; background: transparent; color: var(--bw-text); font-family: var(--bw-font); font-size: 13.5px; }
+.ctx-quick-add input,
+.ctx-quick-add .ctx-add-input {
+  flex: 1; min-width: 0; border: none; outline: none; background: transparent; color: var(--bw-text);
+  font-family: var(--bw-font); font-size: 13.5px; line-height: 1.55;
+  resize: none; overflow-y: auto; max-height: 140px; padding: 2px 0; display: block;
+}
+.ctx-quick-add .ctx-add-submit { padding: 3px 9px; font-size: 12px; }
 
 /* Raw Editor */
 .raw-editor {
@@ -958,7 +965,7 @@ body.mobile-drawer-open .sidebar-backdrop { display: block; }
 .compose-textarea {
   width: 100%; border: none; outline: none; resize: none; background: transparent;
   color: var(--bw-text); font-family: var(--bw-font); font-size: 15.5px; line-height: 1.65;
-  min-height: 82px; padding: 0;
+  min-height: 82px; max-height: 240px; overflow-y: auto; padding: 0;
 }
 .compose-textarea::placeholder { color: var(--bw-syntax); }
 .compose-suggest { margin-top: 6px; }
