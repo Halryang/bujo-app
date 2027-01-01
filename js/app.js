@@ -1062,17 +1062,50 @@ async function maybeRecoverPendingDraft() {
   }
 }
 
-function handleIncomingShareParams() {
+// Old installs and links still use "?share_text="; new ones use "#share_text=", which browsers never send to a server.
+// Called before anything else loads so the text leaves the address bar right away.
+function takeShareFromUrl() {
   const sp = new URLSearchParams(location.search);
-  const shareUrl = sp.get('share_url') || sp.get('url') || '';
-  const shareTitle = sp.get('share_title') || sp.get('title') || '';
-  const shareText = sp.get('share_text') || sp.get('text') || '';
-  const isQuick = sp.get('quick') === '1' || Boolean(shareUrl || shareTitle || shareText);
-  if (!isQuick) return;
+  const hp = new URLSearchParams(location.hash.slice(1));
+  const pick = (...names) => names.map((n) => hp.get(n) || sp.get(n)).find(Boolean) || '';
+  const share = {
+    url: pick('share_url', 'url'),
+    title: pick('share_title', 'title'),
+    text: pick('share_text', 'text')
+  };
+  if (pick('quick') !== '1' && !share.url && !share.title && !share.text) return null;
+  history.replaceState(null, '', location.pathname + (sp.get('mode') ? `?mode=${encodeURIComponent(sp.get('mode'))}` : ''));
+  return share;
+}
 
-  const cleanUrl = location.pathname + (sp.get('mode') ? `?mode=${sp.get('mode')}` : '');
-  history.replaceState(null, '', cleanUrl);
+// Shares the service worker received from the phone's share sheet and kept on this device
+async function takeSharesFromInbox() {
+  if (!('caches' in window) || !(await caches.has('bujo-share-inbox'))) return [];
+  const cache = await caches.open('bujo-share-inbox');
+  const shares = [];
+  for (const req of await cache.keys()) {
+    shares.push(await (await cache.match(req)).json());
+    await cache.delete(req);
+  }
+  return shares;
+}
 
+async function openIncomingShares(fromUrl) {
+  const inbox = await takeSharesFromInbox().catch((err) => {
+    console.warn('[share] inbox read failed:', err);
+    return [];
+  });
+  const shares = [fromUrl, ...inbox].filter(Boolean);
+  if (!shares.length) return;
+  const parts = shares.map(formatShare);
+  modals.openComposeModal({
+    tab: 'quick',
+    prefillText: parts.map((p) => p.prefill).filter(Boolean).join('\n'),
+    preferredTarget: parts.length === 1 ? parts[0].preferred : ''
+  });
+}
+
+function formatShare({ url: shareUrl, title: shareTitle, text: shareText }) {
   let prefill = '';
   const urlMatch = shareUrl || (shareText.match(/https?:\/\/[^\s]+/i)?.[0] || '');
   if (shareTitle && urlMatch) prefill = `[${shareTitle.replace(/[\[\]]/g, '')}](${urlMatch})`;
@@ -1082,7 +1115,7 @@ function handleIncomingShareParams() {
   if (urlMatch && extractYoutubeId(urlMatch) && storage.filesMap.has('bujo/collections/watch-list.md')) {
     preferred = 'bujo/collections/watch-list.md';
   }
-  modals.openComposeModal({ tab: 'quick', prefillText: prefill, preferredTarget: preferred });
+  return { prefill, preferred };
 }
 
 // Service Worker Registration (PWA mode only, deferred waiting activation)
@@ -1094,12 +1127,14 @@ if ('serviceWorker' in navigator && location.protocol !== 'file:' && !IS_LOCALHO
   let promptedWorker = null;
 
   const promptWaitingSw = (worker, { force = false } = {}) => {
-    if (!worker || !navigator.serviceWorker.controller) return;
+    if (!worker || swSkipRequested || !navigator.serviceWorker.controller) return;
     if (!force && promptedWorker === worker) return;
     promptedWorker = worker;
     showToast('새 버전이 준비되었습니다.', '새로고침', () => {
       swSkipRequested = true;
       worker.postMessage({ type: 'SKIP_WAITING' });
+      // Browsers may hold the switch back while the old worker is busy; reopening the page releases it
+      setTimeout(() => { if (!swReloading) location.reload(); }, 3000);
     }, 10000);
   };
 
@@ -1135,6 +1170,7 @@ if ('serviceWorker' in navigator && location.protocol !== 'file:' && !IS_LOCALHO
       watchInstalling(reg.installing);
     }
     reg.addEventListener('updatefound', () => watchInstalling(reg.installing));
+    reg.update().catch((err) => console.debug('[sw] update check failed:', err));
 
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') {
@@ -1172,6 +1208,8 @@ modals.bindModalEvents();
 habitsUi.bindHabitModalEvents();
 routineUi.bindRoutineEvents();
 
+const sharedFromUrl = takeShareFromUrl();
+
 // Boot: hydrate IDB & flush pending outbox BEFORE loading/opening so state.currentVersion is never stale
 await storage.waitForCacheReady();
 let bootFlushed = 0;
@@ -1183,4 +1221,8 @@ await loadVault();
 syncCurrentVersionFromStorage();
 if (bootFlushed > 0) showToast(`오프라인 대기 항목 ${bootFlushed}건이 동기화되었습니다.`);
 await maybeRecoverPendingDraft();
-handleIncomingShareParams();
+await openIncomingShares(sharedFromUrl);
+window.addEventListener('hashchange', () => {
+  const share = takeShareFromUrl();
+  if (share) openIncomingShares(share);
+});
