@@ -3,7 +3,7 @@
 import {
   CONTEXT_MAP, addDaysStr, baseName, detectNaturalDate, escapeAttr, escapeHtml,
   applyInlineEdit, extractBulletBlock, extractContextTag, formatBulletLine, formatMultilineQuickEntries,
-  getOrderedContextKeys, insertBlockIntoSection, isValidDateStr, newDailyTemplate,
+  getOrderedContextKeys, insertBlockIntoSection, isValidDateStr, newDailyTemplate, newMonthlyTemplate,
   nextMondayStr, parseBulletLine, parseFrontmatter, parseMultilineQuickItems,
   prepareDailyReschedule, removeBulletBlockFromLines, resolveRelativePath, setBulletStatusAndMove,
   setLineContextTag, sortPriorityFirst, stripContextTag, todayStr, togglePriorityLine
@@ -12,6 +12,7 @@ import {
   buildContextChipHtml, buildPreviewListHtml, findHtmlCommentEndLine,
   formatAtLabelHtml, renderCalloutHtml, renderFrontmatterHtml, renderInline
 } from './markdown.js';
+import { bindDateJump, buildDateJumpHeaderHtml } from './date-jump.js';
 import { isSingleHttpUrl, resolveSmartLink } from './media.js';
 import {
   buildMonthWeeks, extractScheduledEventDays, getWeekIndexForDay,
@@ -852,6 +853,7 @@ export function createViewsController({
     const defCtx = storage.lastTreeInfo.defaultContext || '';
     const dailyMatch = st.currentPath.match(/^bujo\/daily\/(\d{4}-\d{2}-\d{2})\.md$/i);
     const monthlyMatch = st.currentPath.match(/^bujo\/(\d{4}-\d{2})\.md$/i);
+    let dateJumpInserted = false;
     const routineBar = dailyMatch && routineUi
       ? routineUi.buildQuietRoutineBarInfo(dailyMatch[1])
       : { html: '', prompt: null };
@@ -1058,7 +1060,19 @@ export function createViewsController({
 
       if (line.startsWith('# ')) {
         prevWasH1 = true;
-        html += wrapBlk(`<h1 class="h1"><span class="hash">#</span>${renderInline(line.slice(2), inlineOpts)}</h1>`);
+        const titleHtml = renderInline(line.slice(2), inlineOpts);
+        const jumpKey = (dailyMatch || monthlyMatch)?.[1] || '';
+        if (jumpKey && !dateJumpInserted) {
+          dateJumpInserted = true;
+          html += wrapBlk(buildDateJumpHeaderHtml({
+            mode: dailyMatch ? 'daily' : 'monthly',
+            current: jumpKey,
+            titleHtml,
+            paths: storage.filesMap.keys()
+          }));
+        } else {
+          html += wrapBlk(`<h1 class="h1"><span class="hash">#</span>${titleHtml}</h1>`);
+        }
         i++; continue;
       }
 
@@ -1301,6 +1315,14 @@ export function createViewsController({
 
     bindAlertBanners(canvas);
     bindCanvasInteractions(canvas);
+    bindDateJump(canvas, {
+      getPaths: () => storage.filesMap.keys(),
+      getToday,
+      openLog: (mode, key) => openFile(logPath(mode, key)),
+      createLog,
+      closeOtherPopovers,
+      clampPopover
+    });
     routineUi?.bindQuietRoutineBar(canvas);
     habitsUi.bindHabitInteractions(canvas);
     previewCtrl.hydratePreviews();
@@ -1311,6 +1333,30 @@ export function createViewsController({
         document.getElementById('habitSection')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
       });
     }
+  }
+
+  const logPath = (mode, key) => (mode === 'daily' ? `bujo/daily/${key}.md` : `bujo/${key}.md`);
+
+  async function createLog(mode, key) {
+    const rel = logPath(mode, key);
+    // Another device's sync may have brought the file in while the popover was open
+    if (!storage.filesMap.has(rel)) {
+      const content = mode === 'daily'
+        ? newDailyTemplate(key)
+        : newMonthlyTemplate(key, storage.filesMap.get('bujo/future.md') || '', habitsUi.findLatestMonthlyContent(key));
+      const res = await persistFile(rel, content, { commitMsg: `bujo: create ${mode} ${key}` });
+      if (!res?.ok) {
+        if (!res?.conflict) showToast('기록을 만들지 못했습니다. 잠시 후 다시 시도해 주세요.');
+        return false;
+      }
+    }
+    await openFile(rel);
+    return true;
+  }
+
+  function closeOtherPopovers() {
+    document.querySelectorAll('.daily-move-wrap.open, .add-date-wrap.open, .ctx-chip-wrap.open, .triage-wrap.picker-open, .triage-wrap.col-open')
+      .forEach((w) => w.classList.remove('open', 'picker-open', 'col-open'));
   }
 
   function bindDailyMovePopovers(canvas) {
@@ -1329,7 +1375,7 @@ export function createViewsController({
       toggleBtn?.addEventListener('click', (e) => {
         e.stopPropagation();
         const willOpen = !wrap.classList.contains('open');
-        document.querySelectorAll('.daily-move-wrap.open, .add-date-wrap.open, .ctx-chip-wrap.open, .triage-wrap.picker-open, .triage-wrap.col-open')
+        document.querySelectorAll('.date-jump.open, .daily-move-wrap.open, .add-date-wrap.open, .ctx-chip-wrap.open, .triage-wrap.picker-open, .triage-wrap.col-open')
           .forEach((w) => w.classList.remove('open', 'picker-open', 'col-open'));
         if (willOpen) {
           wrap.classList.add('open');
@@ -2016,7 +2062,7 @@ export function createViewsController({
         dateBtn?.addEventListener('click', (e) => {
           e.stopPropagation();
           const willOpen = !dateWrap.classList.contains('open');
-          document.querySelectorAll('.daily-move-wrap.open, .add-date-wrap.open, .ctx-chip-wrap.open, .triage-wrap.picker-open, .triage-wrap.col-open')
+          document.querySelectorAll('.date-jump.open, .daily-move-wrap.open, .add-date-wrap.open, .ctx-chip-wrap.open, .triage-wrap.picker-open, .triage-wrap.col-open')
             .forEach((w) => w.classList.remove('open', 'picker-open', 'col-open'));
           if (willOpen) {
             dateWrap.classList.add('open');
