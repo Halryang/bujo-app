@@ -6,6 +6,8 @@ import { CONTEXT_MAP, extractBulletBlock, getOrderedContextKeys, resolveLineInde
 import { formatAtLabelHtml } from './markdown.js';
 import { clampPopover } from './ui-helpers.js';
 
+const TOUCH_HOLD_MS = 360;
+
 export function createContextDragController({ storage, getCurrentPath, getRenderedContent, onMoveContext, onReorderItem, onMoveToSection }) {
   let activeDrag = null; // { task, rowEl, ghostBaseText, activeCtxZone, activeItemDrop, activeSectionDrop }
   let lastDragEndedAt = 0;
@@ -30,7 +32,7 @@ export function createContextDragController({ storage, getCurrentPath, getRender
       if (scrollEl) {
         const rect = scrollEl.getBoundingClientRect ? scrollEl.getBoundingClientRect() : { top: 0, bottom: window.innerHeight, height: window.innerHeight };
         const edge = Math.min(76, Math.max(54, rect.height * 0.14));
-        const overDock = Boolean(activeDrag.activeCtxZone?.closest('#ctxDragDock'));
+        const overDock = Boolean(document.elementFromPoint(lastPointer.x, lastPointer.y)?.closest('#ctxDragDock'));
         let delta = 0;
 
         if (lastPointer.y < rect.top + edge) {
@@ -121,6 +123,8 @@ export function createContextDragController({ storage, getCurrentPath, getRender
           groupZoneHit = z;
         }
       }
+      // The dock covers the document: its label and gaps must not drop onto rows hidden behind it
+      if (h.closest('#ctxDragDock')) return null;
 
       if (!itemHit && onReorderItem && sameDoc) {
         const itemEl = h.closest('.item[data-line]:not(.is-empty)');
@@ -275,6 +279,12 @@ export function createContextDragController({ storage, getCurrentPath, getRender
       // Prevent long-press native context menu on touch devices from cancelling drag
       el.addEventListener('contextmenu', (e) => e.preventDefault());
 
+      // touch-action: pan-y leaves swipes to native scrolling; once a long press has started a drag,
+      // cancelling touchmove keeps the browser from taking the gesture back
+      el.addEventListener('touchmove', (e) => {
+        if (activeDrag && e.cancelable) e.preventDefault();
+      }, { passive: false });
+
       const readTask = () => ({
         path: el.dataset.dragPath || getCurrentPath(),
         lineIndex: Number(el.dataset.dragLine),
@@ -295,7 +305,7 @@ export function createContextDragController({ storage, getCurrentPath, getRender
         const isTouch = downEv.pointerType !== 'mouse';
         const startX = downEv.clientX;
         const startY = downEv.clientY;
-        const moveThreshold = isTouch ? 8 : 5;
+        const moveThreshold = isTouch ? 10 : 5;
 
         let started = false;
         let holdTimer = null;
@@ -371,6 +381,8 @@ export function createContextDragController({ storage, getCurrentPath, getRender
 
           if (!started) {
             if (Math.hypot(dx, dy) >= moveThreshold) {
+              // Touch: moving before the long press completes is a scroll, never a drag
+              if (isTouch) { cleanupListeners(); return; }
               startDrag(moveEv.clientX, moveEv.clientY);
             }
             return;
@@ -452,7 +464,7 @@ export function createContextDragController({ storage, getCurrentPath, getRender
         if (isTouch) {
           holdTimer = setTimeout(() => {
             if (!started) startDrag(startX, startY);
-          }, 260);
+          }, TOUCH_HOLD_MS);
         }
 
         window.addEventListener('pointermove', onPointerMove, true);

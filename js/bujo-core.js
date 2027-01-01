@@ -535,6 +535,16 @@ export function removeBulletBlockFromLines(arr, lineIndex, blockLength) {
   return next;
 }
 
+const NON_TODO_SECTION_RE = /^(?:메모(?:\s*·\s*회고)?|일정(?:\s*·\s*핵심)?)$/;
+const TODO_SECTION_RE = /^(?:이달의\s+)?할\s*일$/;
+
+// Notes/events pick up an @context only while grouped under 할 일, so it is dropped again on the way out
+function shouldDropContextTag(lines, srcIdx, parsed, targetTitle) {
+  return (parsed.kind === 'note' || parsed.kind === 'event' || parsed.kind === 'plain') &&
+    TODO_SECTION_RE.test(findEnclosingH2(lines, srcIdx) || '') &&
+    NON_TODO_SECTION_RE.test(targetTitle || '');
+}
+
 export function moveBulletBlockToTarget(lines, srcIdx, targetIdx, placement = 'after', { targetContext } = {}) {
   if (!Array.isArray(lines)) return { ok: false, reason: 'invalid-lines' };
   if (srcIdx < 0 || srcIdx >= lines.length || targetIdx < 0 || targetIdx >= lines.length) {
@@ -561,6 +571,7 @@ export function moveBulletBlockToTarget(lines, srcIdx, targetIdx, placement = 'a
     return Math.ceil(raw.length / 2);
   };
 
+  const dropTag = shouldDropContextTag(lines, srcIdx, parseBulletLine(lines[srcIdx]), findEnclosingH2(lines, targetIdx));
   const srcBaseLevel = getIndentLevel(srcBlock[0]);
   const targetLevel = getIndentLevel(lines[targetIdx]);
   const desiredHeadLevel = placement === 'child'
@@ -573,6 +584,8 @@ export function moveBulletBlockToTarget(lines, srcIdx, targetIdx, placement = 'a
     let outLine = `${'  '.repeat(nextLevel)}${ln.replace(/^\s*/, '')}`;
     if (idx === 0 && placement !== 'child' && desiredHeadLevel === 0 && typeof targetContext === 'string') {
       outLine = setLineContextTag(outLine, targetContext);
+    } else if (idx === 0 && dropTag) {
+      outLine = setLineContextTag(outLine, '');
     }
     return outLine;
   });
@@ -602,9 +615,7 @@ export function moveBulletBlockToSection(lines, srcIdx, h2LineIdx, { targetConte
   if (!srcParsed) return { ok: false, reason: 'not-bullet' };
   const h2Match = lines[h2LineIdx].match(/^##\s+(.+)$/);
   if (!h2Match) return { ok: false, reason: 'not-h2' };
-  const targetTitle = h2Match[1].trim();
-  const isNonTodoSection = /^(?:메모(?:\s*·\s*회고)?|일정(?:\s*·\s*핵심)?)$/.test(targetTitle);
-  const isNoteOrEvent = srcParsed.kind === 'note' || srcParsed.kind === 'event' || srcParsed.kind === 'plain';
+  const dropTag = shouldDropContextTag(lines, srcIdx, srcParsed, h2Match[1].trim());
 
   const srcBlock = extractBulletBlock(lines, srcIdx);
   const getIndentLevel = (ln) => {
@@ -619,7 +630,7 @@ export function moveBulletBlockToSection(lines, srcIdx, h2LineIdx, { targetConte
     if (idx === 0) {
       if (typeof targetContext === 'string') {
         outLine = setLineContextTag(outLine, targetContext);
-      } else if (isNonTodoSection && isNoteOrEvent) {
+      } else if (dropTag) {
         outLine = setLineContextTag(outLine, '');
       }
     }
@@ -684,9 +695,8 @@ export function changeBulletContext(lines, lineIndex, targetContext = '', { ensu
   const parsed = parseBulletLine(lines[lineIndex] || '');
   if (!parsed) return { ok: false, reason: 'not-bullet' };
   if (ensureTodoSection) {
-    const todoRe = /^(?:이달의\s+)?할\s*일$/;
-    const todoRange = findH2Range(lines, todoRe);
-    const inTodoSection = todoRe.test(findEnclosingH2(lines, lineIndex) || '');
+    const todoRange = findH2Range(lines, TODO_SECTION_RE);
+    const inTodoSection = TODO_SECTION_RE.test(findEnclosingH2(lines, lineIndex) || '');
     if (todoRange && (!inTodoSection || parsed.indent.length > 0)) {
       return moveBulletBlockToSection(lines, lineIndex, todoRange.headingIdx, { targetContext });
     }
@@ -694,6 +704,19 @@ export function changeBulletContext(lines, lineIndex, targetContext = '', { ensu
   const next = lines.slice();
   next[lineIndex] = setLineContextTag(lines[lineIndex], targetContext);
   return { ok: true, changed: next[lineIndex] !== lines[lineIndex], lines: next };
+}
+
+// Text/kind edit within the same document. Reopening a finished item moves it out of ## 완료,
+// exactly like tapping its bullet does.
+export function applyInlineEdit(lines, lineIndex, { text = null, kind = null } = {}) {
+  const parsed = parseBulletLine(lines[lineIndex] || '');
+  if (!parsed) return null;
+  const next = lines.slice();
+  next[lineIndex] = formatBulletLine(parsed, text === null ? {} : { text });
+  if (!kind) return next;
+  if (kind === 'todo' || kind === 'priority') return setBulletStatusAndMove(next, lineIndex, kind) || next;
+  next[lineIndex] = formatBulletLine(parseBulletLine(next[lineIndex]), { kind, priority: false });
+  return next;
 }
 
 export function prepareDailyReschedule({
@@ -726,8 +749,14 @@ export function prepareDailyReschedule({
   });
 
   let nextSrcLines;
-  if (keepTrace && (parsed.kind === 'todo' || parsed.kind === 'priority')) {
+  const isOpenTask = (kind) => kind === 'todo' || kind === 'priority';
+  if (keepTrace && isOpenTask(parsed.kind) && isOpenTask(effectiveKind)) {
     const withText = srcLines.slice();
+    // Open sub-tasks travel with the parent, so their originals become traces too (not duplicates)
+    for (let i = lineIndex + 1; i < lineIndex + block.length; i++) {
+      const child = parseBulletLine(withText[i]);
+      if (child && isOpenTask(child.kind)) withText[i] = formatBulletLine(child, { kind: 'migrated' });
+    }
     withText[lineIndex] = formatBulletLine(parsed, { text: nextText });
     nextSrcLines = setBulletStatusAndMove(withText, lineIndex, 'migrated') || withText;
   } else {

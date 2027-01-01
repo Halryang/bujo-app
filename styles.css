@@ -452,7 +452,7 @@ pre.md-codeblock code { font-family: inherit; background: none; padding: 0; }
   user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
   cursor: pointer; color: var(--bw-text-soft); border-radius: 5px; transition: background 0.12s, color 0.12s;
 }
-.glyph.ctx-draggable { cursor: grab; touch-action: none; }
+.glyph.ctx-draggable { cursor: grab; touch-action: pan-y; }
 body.item-reordering, body.item-reordering * { cursor: grabbing !important; user-select: none !important; }
 .glyph.ctx-draggable:hover { background: var(--bw-active); color: var(--bw-text); }
 .glyph.done { color: var(--bw-done); }

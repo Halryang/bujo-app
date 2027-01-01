@@ -2,7 +2,7 @@
 
 import {
   CONTEXT_MAP, addDaysStr, baseName, detectNaturalDate, escapeAttr, escapeHtml,
-  extractBulletBlock, extractContextTag, formatBulletLine, formatMultilineQuickEntries,
+  applyInlineEdit, extractBulletBlock, extractContextTag, formatBulletLine, formatMultilineQuickEntries,
   getOrderedContextKeys, insertBlockIntoSection, isValidDateStr, newDailyTemplate,
   nextMondayStr, parseBulletLine, parseFrontmatter, parseMultilineQuickItems,
   prepareDailyReschedule, removeBulletBlockFromLines, resolveRelativePath, setBulletStatusAndMove,
@@ -122,18 +122,10 @@ export function createViewsController({
         const raw = srcPath === getState().currentPath ? getState().currentContent : storage.filesMap.get(srcPath);
         if (typeof raw !== 'string') return { ok: false };
         const arr = raw.split(/\r?\n/);
-        const b = parseBulletLine(arr[lineIndex]);
-        if (!b) return { ok: false };
-        const overrides = {};
-        if (editedText !== null) overrides.text = editedText;
-        if (editedKind) {
-          overrides.kind = editedKind;
-          overrides.priority = editedKind === 'priority';
-        }
-        const nextLine = formatBulletLine(b, overrides);
-        if (nextLine === arr[lineIndex]) return { ok: true, moved: false };
-        arr[lineIndex] = nextLine;
-        const res = await persistFile(srcPath, arr.join('\n'), { commitMsg: 'bujo: edit item' });
+        const next = applyInlineEdit(arr, lineIndex, { text: editedText, kind: editedKind });
+        if (!next) return { ok: false };
+        if (next.join('\n') === arr.join('\n')) return { ok: true, moved: false };
+        const res = await persistFile(srcPath, next.join('\n'), { commitMsg: 'bujo: edit item' });
         return { ok: Boolean(res?.ok), moved: false };
       });
     }
@@ -1635,14 +1627,21 @@ export function createViewsController({
       // Daily log item edit: text + kind switcher + date selector (quick chips + calendar + optional > trace)
       const today = getToday();
       let selectedDate = curDailyDate;
-      const baseKindGroup = b.kind === 'event' ? 'event' : ((b.kind === 'note' || b.kind === 'plain') ? 'note' : 'todo');
+      // Closed items (done/canceled/migrated/scheduled) show their own state so 할 일 stays pickable to reopen them
+      const closedLabel = { done: '× 완료', canceled: '~ 취소', migrated: '> 이월', scheduled: '< 예약' }[b.kind];
+      const baseKindGroup = closedLabel ? 'closed'
+        : (b.kind === 'event' ? 'event' : ((b.kind === 'note' || b.kind === 'plain') ? 'note' : 'todo'));
       let selectedKindGroup = baseKindGroup;
       const kindChoices = [
+        ...(closedLabel ? [{ key: 'closed', label: closedLabel }] : []),
         { key: 'todo', label: '• 할 일' },
         { key: 'note', label: '– 노트' },
         { key: 'event', label: '○ 일정' }
       ];
-      const getEffectiveEditedKind = () => (selectedKindGroup === baseKindGroup ? null : selectedKindGroup);
+      const getEffectiveEditedKind = () => {
+        if (selectedKindGroup === baseKindGroup) return null;
+        return selectedKindGroup === 'todo' && b.priority ? 'priority' : selectedKindGroup;
+      };
       const canKeepTraceForCurrent = () => {
         const eff = getEffectiveEditedKind() || b.kind;
         return eff === 'todo' || eff === 'priority';
@@ -1785,7 +1784,7 @@ export function createViewsController({
           targetDate,
           editedText: textInp.value.replace(/\r?\n/g, ' '),
           editedKind: getEffectiveEditedKind(),
-          keepTrace: Boolean(traceChk?.checked)
+          keepTrace: Boolean(traceChk?.checked) && canKeepTraceForCurrent()
         });
         if (!res?.ok) {
           finished = false;
