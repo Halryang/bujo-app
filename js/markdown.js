@@ -152,7 +152,7 @@ function getFmIconSvg(key) {
   return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="16" y2="12"/><line x1="4" y1="18" x2="12" y2="18"/></svg>`;
 }
 
-export function renderFrontmatterHtml(fm, { open } = {}) {
+export function renderFrontmatterHtml(fm, { open = true, showQt = false } = {}) {
   const isQt = fm.entries.some(e => {
     const k = e.key.toLowerCase();
     if (k === 'passage' || k === 'scripture') return true;
@@ -161,7 +161,7 @@ export function renderFrontmatterHtml(fm, { open } = {}) {
     }
     return false;
   });
-  const isOpen = typeof open === 'boolean' ? open : !isQt;
+  if (isQt && !showQt) return '';
   const chev = `<svg class="fm-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`;
   const rows = fm.entries.map(e => {
     const valHtml = e.items
@@ -169,7 +169,7 @@ export function renderFrontmatterHtml(fm, { open } = {}) {
       : `<div class="fm-val">${escapeHtml(e.value)}</div>`;
     return `<div class="fm-row"><div class="fm-key">${getFmIconSvg(e.key)}<span>${escapeHtml(e.key)}</span></div>${valHtml}</div>`;
   }).join('');
-  return `<details class="fm-card"${isOpen ? ' open' : ''}><summary class="fm-summary"><span>속성</span>${chev}</summary><div class="fm-rows">${rows}</div></details>`;
+  return `<details class="fm-card"${open ? ' open' : ''}><summary class="fm-summary"><span>속성</span>${chev}</summary><div class="fm-rows">${rows}</div></details>`;
 }
 
 function getCalloutMeta(rawType) {
