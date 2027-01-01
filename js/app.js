@@ -50,6 +50,7 @@ const setState = (patch) => Object.assign(state, patch);
 
 let saveTimer = null;
 let pendingSave = null; // { path, content, version }
+let activeFlush = null; // in-flight typing autosave; the next one must wait for its new version
 const fileOpQueues = new Map();
 let pendingImageHandler = null;
 let lastNarrowState = isNarrowViewport();
@@ -251,7 +252,7 @@ const views = createViewsController({
   setState,
   withFileLock,
   persistFile,
-  saveNow,
+  flushPendingSave,
   scheduleSave,
   appendEntryToFile,
   openFile,
@@ -298,16 +299,18 @@ async function flushPendingSave({ keepalive = false } = {}) {
     clearTimeout(saveTimer);
     saveTimer = null;
   }
-  if (!pendingSave) return { ok: true };
+  let prevRes = null;
+  while (activeFlush) prevRes = await activeFlush;
+  if (!pendingSave) return prevRes || { ok: true };
   const { path, content, version } = pendingSave;
   pendingSave = null;
   savePendingDraft(path, content, version);
-  const res = await persistFile(path, content, {
+  activeFlush = persistFile(path, content, {
     expectedVersion: version,
     silentIfNotCurrent: path !== state.currentPath,
     keepalive
-  });
-  return res || { ok: false };
+  }).catch((err) => ({ ok: false, error: err?.message })).finally(() => { activeFlush = null; });
+  return (await activeFlush) || { ok: false };
 }
 
 function scheduleSave(newContent) {
@@ -326,7 +329,7 @@ async function persistFile(relPath, content, {
   commitMsg = '', expectedVersion = null, forceOverwrite = false,
   silentIfNotCurrent = false, keepalive = false, skipHabitAutoHook = false
 } = {}) {
-  const isCur = relPath === state.currentPath;
+  let isCur = relPath === state.currentPath;
   if (isCur && !silentIfNotCurrent) setSavePill('저장 중...');
 
   const res = await storage.writeFile(relPath, content, {
@@ -335,6 +338,8 @@ async function persistFile(relPath, content, {
     forceOverwrite,
     keepalive
   });
+  // Another document may have been opened while this save was in flight
+  isCur = relPath === state.currentPath;
 
   if (res && res.conflict) {
     if (isCur) setSavePill('충돌 확인 필요');
@@ -375,19 +380,6 @@ async function persistFile(relPath, content, {
   if (isCur && !silentIfNotCurrent) setSavePill('저장 실패');
   showToast((res && res.error) || '저장에 실패했습니다.');
   return res || { ok: false };
-}
-
-async function saveNow(newContent, commitMsg = '') {
-  if (state.currentReadonly || !state.currentPath) return { ok: false };
-  if (saveTimer !== null) { clearTimeout(saveTimer); saveTimer = null; }
-  pendingSave = null;
-  const prevContent = state.currentContent;
-  state.currentContent = newContent;
-  const res = await persistFile(state.currentPath, newContent, { commitMsg, expectedVersion: state.currentVersion });
-  if (!res || !res.ok) {
-    state.currentContent = prevContent;
-  }
-  return res;
 }
 
 function syncCurrentVersionFromStorage() {
@@ -561,6 +553,14 @@ async function uploadAndFormatImage(file, targetMdPath, caption = '') {
   const kb = Math.max(1, Math.round(compressed.size / 1024));
   const alt = caption.replace(/[\[\]]/g, '').trim();
   return { markdown: `![${alt}](${relHref})`, relHref, repoPath: up.path, kb, ext: compressed.ext };
+}
+
+async function appendImageToDoc(path, markdown) {
+  const res = await appendEntryToFile(path, [`- \`–\` ${markdown}`], {
+    secRegex: /^메모(?:\s*·\s*회고)?$|^항목$/, fallbackHeading: '## 메모 · 회고'
+  });
+  if (res?.ok) views.renderCanvas();
+  return res;
 }
 
 function triggerFilePicker(onFiles) {
@@ -785,22 +785,22 @@ document.addEventListener('paste', async (e) => {
   }
   if (state.viewMode !== 'file' || state.currentReadonly || !state.currentPath) return;
   e.preventDefault();
+  const docPath = state.currentPath;
   try {
     showToast('클립보드 이미지 압축·업로드 중...');
-    const res = await uploadAndFormatImage(file, state.currentPath, '');
+    const res = await uploadAndFormatImage(file, docPath, '');
     if (state.rawMode) {
       const ta = document.getElementById('rawArea');
       if (ta) {
         const start = ta.selectionStart ?? ta.value.length;
         const next = ta.value.slice(0, start) + res.markdown + ta.value.slice(ta.selectionEnd ?? start);
         ta.value = next;
-        await saveNow(next);
+        scheduleSave(next);
+        await flushPendingSave();
       }
     } else {
-      const arr = state.currentContent.split(/\r?\n/);
-      insertBlockIntoSection(arr, /^메모(?:\s*·\s*회고)?$|^항목$/, [`- \`–\` ${res.markdown}`], '## 메모 · 회고');
-      await saveNow(arr.join('\n'), 'bujo: paste image');
-      views.renderCanvas();
+      const saved = await appendImageToDoc(docPath, res.markdown);
+      if (!saved?.ok) return;
     }
     showToast(`스크린샷 첨부 완료 (${res.kb}KB ${res.ext.toUpperCase()} · EXIF 제거)`);
   } catch (err) {
@@ -830,13 +830,12 @@ canvasWrap?.addEventListener('drop', async (e) => {
   canvasWrap.classList.remove('file-drop-active');
   if (!imgFile) return;
   e.preventDefault();
+  const docPath = state.currentPath;
   try {
     showToast('드롭된 이미지 압축·업로드 중...');
-    const res = await uploadAndFormatImage(imgFile, state.currentPath, '');
-    const arr = state.currentContent.split(/\r?\n/);
-    insertBlockIntoSection(arr, /^메모(?:\s*·\s*회고)?$|^항목$/, [`- \`–\` ${res.markdown}`], '## 메모 · 회고');
-    await saveNow(arr.join('\n'), 'bujo: drop image');
-    views.renderCanvas();
+    const res = await uploadAndFormatImage(imgFile, docPath, '');
+    const saved = await appendImageToDoc(docPath, res.markdown);
+    if (!saved?.ok) return;
     showToast(`이미지 첨부 완료 (${res.kb}KB ${res.ext.toUpperCase()})`);
   } catch (err) {
     showToast(err.message || '이미지 업로드 실패');

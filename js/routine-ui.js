@@ -2,8 +2,8 @@
 
 import {
   CONTEXT_DEFS, CONTEXT_MAP, addDaysStr, escapeAttr, escapeHtml,
-  extractBulletBlock, extractContextTag, insertBlockIntoSection,
-  newDailyTemplate, newMonthlyTemplate, parseBulletLine,
+  extractContextTag, insertBlockIntoSection,
+  newDailyTemplate, newMonthlyTemplate, parseBulletLine, prepareMigration, resolveLineIndex,
   setBulletStatusAndMove, setLineContextTag, sortPriorityFirst,
   todayStr, togglePriorityLine
 } from './bujo-core.js';
@@ -26,6 +26,7 @@ import {
 import { showToast } from './ui-helpers.js';
 
 const ROUTINE_STORAGE_KEY = 'bw_routine_state';
+const SRC_MARK_FAILED = '옮긴 곳에는 추가됐으나 원본 표시 저장에 실패했습니다. 중복 여부를 확인해 주세요.';
 
 export function createRoutineUiController({
   storage,
@@ -606,31 +607,27 @@ export function createRoutineUiController({
       if (task.lineIndex < 0 || task.lineIndex >= srcArr.length) return;
 
       if (act === 'today') {
-        const block = extractBulletBlock(srcArr, task.lineIndex);
-        block[0] = `- [ ] ${task.priority ? '* ' : ''}${task.text}`;
-        const addRes = await appendEntryToFile(`bujo/daily/${targetDate}.md`, block, {
+        const mig = prepareMigration(srcArr, [task.lineIndex], 'migrated');
+        if (!mig.count) return;
+        const addRes = await appendEntryToFile(`bujo/daily/${targetDate}.md`, mig.movedLines, {
           secRegex: /^할\s*일$/, fallbackHeading: '## 할 일',
           createTemplateFn: () => newDailyTemplate(targetDate)
         });
         if (!addRes || !addRes.ok) return;
-        const nextSrc = setBulletStatusAndMove(srcArr, task.lineIndex, 'migrated');
-        if (nextSrc) {
-          await persistFile(task.path, nextSrc.join('\n'), { commitMsg: `bujo: migrate task to ${targetDate}` });
-        }
+        const srcRes = await persistFile(task.path, mig.lines.join('\n'), { commitMsg: `bujo: migrate task to ${targetDate}` });
+        if (!srcRes?.ok) { showToast(SRC_MARK_FAILED); return; }
         showToast(`오늘(${targetDate.slice(5)})로 이월했습니다.`);
       } else if (act === 'monthly') {
-        const block = extractBulletBlock(srcArr, task.lineIndex);
-        block[0] = `- [ ] ${task.priority ? '* ' : ''}${task.text}`;
+        const mig = prepareMigration(srcArr, [task.lineIndex], 'scheduled');
+        if (!mig.count) return;
         const fut = storage.filesMap.get('bujo/future.md') || '';
-        const addRes = await appendEntryToFile(`bujo/${ym}.md`, block, {
+        const addRes = await appendEntryToFile(`bujo/${ym}.md`, mig.movedLines, {
           secRegex: /^이달의\s*할\s*일$/, fallbackHeading: '## 이달의 할 일',
           createTemplateFn: () => newMonthlyTemplate(ym, fut, habitsUi.findLatestMonthlyContent(ym))
         });
         if (!addRes || !addRes.ok) return;
-        const nextSrc = setBulletStatusAndMove(srcArr, task.lineIndex, 'scheduled');
-        if (nextSrc) {
-          await persistFile(task.path, nextSrc.join('\n'), { commitMsg: `bujo: schedule task to ${ym}` });
-        }
+        const srcRes = await persistFile(task.path, mig.lines.join('\n'), { commitMsg: `bujo: schedule task to ${ym}` });
+        if (!srcRes?.ok) { showToast(SRC_MARK_FAILED); return; }
         showToast(`${ym} 월간 로그로 옮겼습니다.`);
       } else if (act === 'done') {
         const nextSrc = setBulletStatusAndMove(srcArr, task.lineIndex, 'done');
@@ -662,13 +659,11 @@ export function createRoutineUiController({
     for (const t of items) {
       const raw = storage.filesMap.get(t.path);
       if (typeof raw !== 'string') continue;
-      const lines = raw.split(/\r?\n/);
-      if (t.lineIndex < 0 || t.lineIndex >= lines.length) continue;
-      const blk = extractBulletBlock(lines, t.lineIndex);
-      blk[0] = `- [ ] ${t.priority ? '* ' : ''}${t.text}`;
-      combinedBlocks.push(...blk);
-      if (!bySource.has(t.path)) bySource.set(t.path, []);
-      bySource.get(t.path).push(t.lineIndex);
+      if (!bySource.has(t.path)) bySource.set(t.path, { raw, indices: [] });
+      bySource.get(t.path).indices.push(t.lineIndex);
+    }
+    for (const { raw, indices } of bySource.values()) {
+      combinedBlocks.push(...prepareMigration(raw.split(/\r?\n/), indices).movedLines);
     }
     if (!combinedBlocks.length) return;
 
@@ -678,21 +673,19 @@ export function createRoutineUiController({
     });
     if (!addRes || !addRes.ok) return;
 
-    for (const [srcPath, indices] of bySource.entries()) {
+    let allMarked = true;
+    for (const [srcPath, { raw: plannedRaw, indices }] of bySource.entries()) {
       await withFileLock(srcPath, async () => {
         const raw = storage.filesMap.get(srcPath);
         if (typeof raw !== 'string') return;
-        let arr = raw.split(/\r?\n/);
-        const sortedDesc = [...new Set(indices)].sort((a, b) => b - a);
-        for (const li of sortedDesc) {
-          const next = setBulletStatusAndMove(arr, li, 'migrated');
-          if (next) arr = next;
-        }
-        await persistFile(srcPath, arr.join('\n'), { commitMsg: `bujo: batch migrate to ${targetDate}` });
+        const arr = raw.split(/\r?\n/);
+        const mig = prepareMigration(arr, indices.map((li) => resolveLineIndex(arr, li, plannedRaw)));
+        const srcRes = await persistFile(srcPath, mig.lines.join('\n'), { commitMsg: `bujo: batch migrate to ${targetDate}` });
+        if (!srcRes?.ok) allMarked = false;
       });
     }
 
-    showToast(`${items.length}건을 오늘(${targetDate.slice(5)})로 일괄 이월했습니다.`);
+    showToast(allMarked ? `${items.length}건을 오늘(${targetDate.slice(5)})로 일괄 이월했습니다.` : SRC_MARK_FAILED);
     renderRoutineModal();
     refreshActiveView();
   }
@@ -770,31 +763,27 @@ export function createRoutineUiController({
           }
         }
       } else if (act === 'tomorrow') {
-        const blk = extractBulletBlock(arr, lineIndex);
-        blk[0] = `- [ ] ${parsed.priority ? '* ' : ''}${parsed.text}`;
-        const addRes = await appendEntryToFile(`bujo/daily/${nextDate}.md`, blk, {
+        const mig = prepareMigration(arr, [lineIndex], 'migrated');
+        if (!mig.count) return;
+        const addRes = await appendEntryToFile(`bujo/daily/${nextDate}.md`, mig.movedLines, {
           secRegex: /^할\s*일$/, fallbackHeading: '## 할 일',
           createTemplateFn: () => newDailyTemplate(nextDate)
         });
         if (!addRes || !addRes.ok) return;
-        const nextArr = setBulletStatusAndMove(arr, lineIndex, 'migrated');
-        if (nextArr) {
-          await persistFile(rel, nextArr.join('\n'), { commitMsg: `bujo: defer task to ${nextDate}` });
-        }
+        const srcRes = await persistFile(rel, mig.lines.join('\n'), { commitMsg: `bujo: defer task to ${nextDate}` });
+        if (!srcRes?.ok) { showToast(SRC_MARK_FAILED); return; }
         showToast(`내일(${nextDate.slice(5)})로 이월했습니다.`);
       } else if (act === 'monthly') {
-        const blk = extractBulletBlock(arr, lineIndex);
-        blk[0] = `- [ ] ${parsed.priority ? '* ' : ''}${parsed.text}`;
+        const mig = prepareMigration(arr, [lineIndex], 'scheduled');
+        if (!mig.count) return;
         const fut = storage.filesMap.get('bujo/future.md') || '';
-        const addRes = await appendEntryToFile(`bujo/${targetYm}.md`, blk, {
+        const addRes = await appendEntryToFile(`bujo/${targetYm}.md`, mig.movedLines, {
           secRegex: /^이달의\s*할\s*일$/, fallbackHeading: '## 이달의 할 일',
           createTemplateFn: () => newMonthlyTemplate(targetYm, fut, habitsUi.findLatestMonthlyContent(targetYm))
         });
         if (!addRes || !addRes.ok) return;
-        const nextArr = setBulletStatusAndMove(arr, lineIndex, 'scheduled');
-        if (nextArr) {
-          await persistFile(rel, nextArr.join('\n'), { commitMsg: `bujo: schedule task to ${targetYm}` });
-        }
+        const srcRes = await persistFile(rel, mig.lines.join('\n'), { commitMsg: `bujo: schedule task to ${targetYm}` });
+        if (!srcRes?.ok) { showToast(SRC_MARK_FAILED); return; }
         showToast(`${targetYm} 월간 로그로 옮겼습니다.`);
       } else if (act === 'cancel') {
         const nextArr = setBulletStatusAndMove(arr, lineIndex, 'canceled');
@@ -820,26 +809,16 @@ export function createRoutineUiController({
       const open = snap.topLevelOpenTasks;
       if (!open.length) return;
 
-      let arr = content.split(/\r?\n/);
-      const combined = [];
-      for (const t of open) {
-        const blk = extractBulletBlock(arr, t.lineIndex);
-        blk[0] = `- [ ] ${t.priority ? '* ' : ''}${t.text}`;
-        combined.push(...blk);
-      }
+      const mig = prepareMigration(content.split(/\r?\n/), open.map((t) => t.lineIndex));
 
-      const addRes = await appendEntryToFile(`bujo/daily/${nextDate}.md`, combined, {
+      const addRes = await appendEntryToFile(`bujo/daily/${nextDate}.md`, mig.movedLines, {
         secRegex: /^할\s*일$/, fallbackHeading: '## 할 일',
         createTemplateFn: () => newDailyTemplate(nextDate)
       });
       if (!addRes || !addRes.ok) return;
 
-      const sortedDesc = open.map((t) => t.lineIndex).sort((a, b) => b - a);
-      for (const li of sortedDesc) {
-        const nextArr = setBulletStatusAndMove(arr, li, 'migrated');
-        if (nextArr) arr = nextArr;
-      }
-      await persistFile(rel, arr.join('\n'), { commitMsg: `bujo: defer remaining tasks to ${nextDate}` });
+      const srcRes = await persistFile(rel, mig.lines.join('\n'), { commitMsg: `bujo: defer remaining tasks to ${nextDate}` });
+      if (!srcRes?.ok) { showToast(SRC_MARK_FAILED); return; }
       showToast(`남은 ${open.length}건을 내일(${nextDate.slice(5)})로 이월했습니다.`);
     });
 

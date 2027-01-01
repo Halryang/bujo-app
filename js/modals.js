@@ -3,10 +3,10 @@
 
 import {
   CONTEXT_MAP, addCollectionLinkToIndex, addDaysStr, addMonthsStr, baseName,
-  detectNaturalDate, escapeAttr, escapeHtml, extractBulletBlock,
+  detectNaturalDate, escapeAttr, escapeHtml,
   formatBulletLine, formatMultilineQuickEntries, insertBlockIntoSection, isValidDateStr,
   newCollectionTemplate, newDailyTemplate, newInboxTemplate, newMonthlyTemplate,
-  parseBulletLine, parseMultilineQuickItems, parseRepeatTag, relativeAssetHref,
+  parseBulletLine, parseMultilineQuickItems, parseRepeatTag, prepareMigration, relativeAssetHref,
   searchVault, setBulletStatusAndMove, slugifyFilename, todayStr
 } from './bujo-core.js';
 import {
@@ -619,38 +619,32 @@ export function createModalsController({
         if (task.lineIndex < 0 || task.lineIndex >= srcArr.length) return;
 
         if (act === 'today') {
-          const block = extractBulletBlock(srcArr, task.lineIndex);
-          block[0] = `- [ ] ${task.priority ? '* ' : ''}${task.text}`;
-          const addRes = await appendEntryToFile(`bujo/daily/${today}.md`, block, {
+          const mig = prepareMigration(srcArr, [task.lineIndex], 'migrated');
+          if (!mig.count) return;
+          const addRes = await appendEntryToFile(`bujo/daily/${today}.md`, mig.movedLines, {
             secRegex: /^할\s*일$/, fallbackHeading: '## 할 일',
             createTemplateFn: () => newDailyTemplate(today)
           });
           if (!addRes || !addRes.ok) return;
-          const nextSrc = setBulletStatusAndMove(srcArr, task.lineIndex, 'migrated');
-          if (nextSrc) {
-            const srcRes = await persistFile(task.path, nextSrc.join('\n'), { commitMsg: `bujo: migrate task to ${today}` });
-            if (!srcRes || !srcRes.ok) {
-              showToast(`오늘(${today})에는 추가됐으나 원본 표시(>) 저장에 실패했습니다.`);
-              return;
-            }
+          const srcRes = await persistFile(task.path, mig.lines.join('\n'), { commitMsg: `bujo: migrate task to ${today}` });
+          if (!srcRes || !srcRes.ok) {
+            showToast(`오늘(${today})에는 추가됐으나 원본 표시(>) 저장에 실패했습니다.`);
+            return;
           }
           showToast(`오늘(${today})로 이월되었습니다.`);
         } else if (act === 'monthly') {
-          const block = extractBulletBlock(srcArr, task.lineIndex);
-          block[0] = `- [ ] ${task.priority ? '* ' : ''}${task.text}`;
+          const mig = prepareMigration(srcArr, [task.lineIndex], 'scheduled');
+          if (!mig.count) return;
           const futureContent = storage.filesMap.get('bujo/future.md') || '';
-          const addRes = await appendEntryToFile(`bujo/${ym}.md`, block, {
+          const addRes = await appendEntryToFile(`bujo/${ym}.md`, mig.movedLines, {
             secRegex: /^이달의\s*할\s*일$/, fallbackHeading: '## 이달의 할 일',
             createTemplateFn: () => newMonthlyTemplate(ym, futureContent, findLatestMonthlyContent(ym))
           });
           if (!addRes || !addRes.ok) return;
-          const nextSrc = setBulletStatusAndMove(srcArr, task.lineIndex, 'scheduled');
-          if (nextSrc) {
-            const srcRes = await persistFile(task.path, nextSrc.join('\n'), { commitMsg: `bujo: schedule task to ${ym}` });
-            if (!srcRes || !srcRes.ok) {
-              showToast(`${ym} 월간 로그에는 추가됐으나 원본 표시(<) 저장에 실패했습니다.`);
-              return;
-            }
+          const srcRes = await persistFile(task.path, mig.lines.join('\n'), { commitMsg: `bujo: schedule task to ${ym}` });
+          if (!srcRes || !srcRes.ok) {
+            showToast(`${ym} 월간 로그에는 추가됐으나 원본 표시(<) 저장에 실패했습니다.`);
+            return;
           }
           showToast(`${ym} 월간 로그로 스케줄링되었습니다.`);
         } else if (act === 'done') {

@@ -719,6 +719,32 @@ export function applyInlineEdit(lines, lineIndex, { text = null, kind = null } =
   return next;
 }
 
+// Plans a migration of open tasks out of one document. Selected sub-tasks already travel inside their
+// selected parent, so each line is copied once and every open line that left is marked in the source.
+export function prepareMigration(lines, lineIndices, targetKind = 'migrated') {
+  const isOpen = (b) => Boolean(b) && (b.kind === 'todo' || b.kind === 'priority');
+  const next = lines.slice();
+  const movedLines = [];
+  let count = 0;
+  let coveredEnd = 0;
+  for (const idx of [...new Set(lineIndices)].sort((a, b) => a - b)) {
+    const head = parseBulletLine(lines[idx] || '');
+    if (!isOpen(head)) continue;
+    count++;
+    if (idx < coveredEnd) continue;
+    const block = extractBulletBlock(lines, idx);
+    coveredEnd = idx + block.length;
+    block.forEach((ln, i) => {
+      movedLines.push(i === 0
+        ? formatBulletLine(head, { indent: '', text: head.text.trim() })
+        : ln.slice(head.indent.length));
+      const b = parseBulletLine(ln);
+      if (isOpen(b) && b.text.trim()) next[idx + i] = formatBulletLine(b, { kind: targetKind });
+    });
+  }
+  return { count, movedLines, lines: next };
+}
+
 export function prepareDailyReschedule({
   srcContent,
   lineIndex,

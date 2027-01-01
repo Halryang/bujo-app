@@ -4,8 +4,8 @@ import {
   CONTEXT_MAP, addDaysStr, baseName, detectNaturalDate, escapeAttr, escapeHtml,
   applyInlineEdit, extractBulletBlock, extractContextTag, formatBulletLine, formatMultilineQuickEntries,
   getOrderedContextKeys, insertBlockIntoSection, isValidDateStr, newDailyTemplate, newMonthlyTemplate,
-  nextMondayStr, parseBulletLine, parseFrontmatter, parseMultilineQuickItems,
-  prepareDailyReschedule, removeBulletBlockFromLines, resolveRelativePath, setBulletStatusAndMove,
+  findEnclosingH2, nextMondayStr, parseBulletLine, parseFrontmatter, parseMultilineQuickItems,
+  prepareDailyReschedule, removeBulletBlockFromLines, resolveLineIndex, resolveRelativePath, setBulletStatusAndMove,
   setLineContextTag, sortPriorityFirst, stripContextTag, todayStr, togglePriorityLine
 } from './bujo-core.js';
 import {
@@ -35,7 +35,7 @@ export function createViewsController({
   setState,
   withFileLock,
   persistFile,
-  saveNow,
+  flushPendingSave,
   scheduleSave,
   appendEntryToFile,
   openFile,
@@ -58,6 +58,28 @@ export function createViewsController({
   const getRenderedContent = (path) => renderedContents.get(path);
 
   const getToday = () => todayStr() || storage.lastTreeInfo.today;
+
+  const getLatestContent = (path) => (path === getState().currentPath ? getState().currentContent : storage.filesMap.get(path));
+
+  // Every line edit waits its turn per file and is applied to the latest content, so quick
+  // consecutive taps never race each other into a false "edited on another device" conflict.
+  async function updateLine({ path, lineIndex, rendered, commitMsg = '' }, mutate) {
+    return withFileLock(path, async () => {
+      const raw = getLatestContent(path);
+      if (typeof raw !== 'string') return { ok: false };
+      const lines = raw.split(/\r?\n/);
+      const idx = resolveLineIndex(lines, lineIndex, rendered);
+      if (idx < 0) {
+        showToast('방금 내용이 바뀌어 적용하지 않았습니다. 다시 시도해 주세요.');
+        return { ok: false };
+      }
+      const origLine = lines[idx];
+      const next = mutate(lines.slice(), idx);
+      if (!next) return { ok: false };
+      const res = await persistFile(path, next.join('\n'), { commitMsg });
+      return { ok: Boolean(res?.ok), origLine, lines: next };
+    });
+  }
 
   function formatWeekdayKo(dateStr) {
     if (!isValidDateStr(dateStr)) return '';
@@ -840,7 +862,8 @@ export function createViewsController({
       ta.addEventListener('keydown', async (e) => {
         if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
           e.preventDefault();
-          await saveNow(ta.value);
+          scheduleSave(ta.value);
+          await flushPendingSave();
         }
       });
       return;
@@ -1574,15 +1597,13 @@ export function createViewsController({
         e.stopPropagation();
         if (Date.now() - dragCtrl.getLastDragEndedAt() < 250) return;
         const idx = Number(el.dataset.toggleLine);
-        const cur = getState();
-        const lines = cur.currentContent.split(/\r?\n/);
-        const origLine = lines[idx] || '';
-        const next = setBulletStatusAndMove(lines, idx);
-        if (next) {
-          const r = await saveNow(next.join('\n'), 'bujo: toggle status');
-          renderCanvas();
-          if (r?.ok) await maybeScheduleRecurringTask(cur.currentPath, origLine, next);
-        }
+        const path = getState().currentPath;
+        const r = await updateLine(
+          { path, lineIndex: idx, rendered: getRenderedContent(path), commitMsg: 'bujo: toggle status' },
+          (lines, i) => setBulletStatusAndMove(lines, i)
+        );
+        renderCanvas();
+        if (r.ok) await maybeScheduleRecurringTask(path, r.origLine, r.lines);
       });
     });
 
@@ -1591,19 +1612,22 @@ export function createViewsController({
       btn.addEventListener('click', async (e) => {
         e.stopPropagation();
         const idx = Number(btn.dataset.prioLine);
-        const curPath = getState().currentPath;
-        await withFileLock(curPath, async () => {
-          const arr = getState().currentContent.split(/\r?\n/);
-          const nextLine = togglePriorityLine(arr[idx]);
-          if (!nextLine) return;
-          const becamePrio = parseBulletLine(nextLine)?.kind === 'priority';
-          arr[idx] = nextLine;
-          const r = await saveNow(arr.join('\n'), 'bujo: toggle priority');
-          if (r?.ok) {
-            renderCanvas();
-            showToast(becamePrio ? '중요 할 일(*)로 표시했습니다.' : '중요 표시를 해제했습니다.');
+        const path = getState().currentPath;
+        let becamePrio = false;
+        const r = await updateLine(
+          { path, lineIndex: idx, rendered: getRenderedContent(path), commitMsg: 'bujo: toggle priority' },
+          (lines, i) => {
+            const nextLine = togglePriorityLine(lines[i]);
+            if (!nextLine) return null;
+            becamePrio = parseBulletLine(nextLine)?.kind === 'priority';
+            lines[i] = nextLine;
+            return lines;
           }
-        });
+        );
+        if (r.ok) {
+          renderCanvas();
+          showToast(becamePrio ? '중요 할 일(*)로 표시했습니다.' : '중요 표시를 해제했습니다.');
+        }
       });
     });
 
@@ -1611,12 +1635,13 @@ export function createViewsController({
       btn.addEventListener('click', async (e) => {
         e.stopPropagation();
         const idx = Number(btn.dataset.cancelLine);
-        const next = setBulletStatusAndMove(getState().currentContent.split(/\r?\n/), idx, 'canceled');
-        if (next) {
-          const r = await saveNow(next.join('\n'), 'bujo: cancel task');
-          renderCanvas();
-          if (r?.ok) showToast('항목을 취소(~) 처리했습니다.');
-        }
+        const path = getState().currentPath;
+        const r = await updateLine(
+          { path, lineIndex: idx, rendered: getRenderedContent(path), commitMsg: 'bujo: cancel task' },
+          (lines, i) => setBulletStatusAndMove(lines, i, 'canceled')
+        );
+        renderCanvas();
+        if (r.ok) showToast('항목을 취소(~) 처리했습니다.');
       });
     });
 
@@ -1657,8 +1682,10 @@ export function createViewsController({
           if (saved) return; saved = true;
           const nextLine = formatBulletLine(b, { text: inp.value.replace(/\r?\n/g, ' ') });
           if (nextLine === arr[idx]) { renderCanvas(); return; }
-          arr[idx] = nextLine;
-          await saveNow(arr.join('\n'));
+          await updateLine(
+            { path: curState.currentPath, lineIndex: idx, rendered: arr.join('\n') },
+            (lines, i) => { lines[i] = nextLine; return lines; }
+          );
           renderCanvas();
         };
         inp.addEventListener('keydown', (ev) => {
@@ -1943,6 +1970,7 @@ export function createViewsController({
       const startEdit = (e) => {
         e.stopPropagation();
         const idx = Number(el.dataset.editPara);
+        const path = getState().currentPath;
         const arr = getState().currentContent.split(/\r?\n/);
         const ta = document.createElement('textarea');
         ta.className = 'inline-edit'; ta.rows = 2; ta.style.width = '100%'; ta.value = arr[idx];
@@ -1952,8 +1980,10 @@ export function createViewsController({
           if (saved) return; saved = true;
           const nextLine = ta.value.replace(/\r?\n/g, ' ');
           if (nextLine === arr[idx]) { renderCanvas(); return; }
-          arr[idx] = nextLine;
-          await saveNow(arr.join('\n'));
+          await updateLine(
+            { path, lineIndex: idx, rendered: arr.join('\n') },
+            (lines, i) => { lines[i] = nextLine; return lines; }
+          );
           renderCanvas();
         };
         ta.addEventListener('keydown', (ev) => { if (ev.key === 'Enter' && !ev.shiftKey) { ev.preventDefault(); commit(); } if (ev.key === 'Escape') { saved = true; renderCanvas(); } });
@@ -1967,6 +1997,7 @@ export function createViewsController({
       const startEdit = (e) => {
         e.stopPropagation();
         const idx = Number(el.dataset.editQuote);
+        const path = getState().currentPath;
         const arr = getState().currentContent.split(/\r?\n/);
         const rawVal = arr[idx].replace(/^>\s?/, '');
         const ta = document.createElement('textarea');
@@ -1978,8 +2009,10 @@ export function createViewsController({
           if (saved) return; saved = true;
           const nextLine = '> ' + ta.value.replace(/\r?\n/g, ' ');
           if (nextLine === arr[idx]) { renderCanvas(); return; }
-          arr[idx] = nextLine;
-          await saveNow(arr.join('\n'));
+          await updateLine(
+            { path, lineIndex: idx, rendered: arr.join('\n') },
+            (lines, i) => { lines[i] = nextLine; return lines; }
+          );
           renderCanvas();
         };
         ta.addEventListener('keydown', (ev) => { if (ev.key === 'Enter' && !ev.shiftKey) { ev.preventDefault(); commit(); } if (ev.key === 'Escape') { saved = true; renderCanvas(); } });
@@ -2110,6 +2143,8 @@ export function createViewsController({
         submitBtn.textContent = count >= 2 ? `${count}건 추가` : '추가';
       };
 
+      const docPath = getState().currentPath;
+      const docRendered = getRenderedContent(docPath);
       const insertAtRow = async (rawLines, symKey = 'todo') => {
         const linesToInsert = Array.isArray(rawLines) ? rawLines : [rawLines];
         if (!linesToInsert.length) return;
@@ -2132,16 +2167,29 @@ export function createViewsController({
           }
           return;
         }
-        let insertAt = Number(row.dataset.insert);
-        const arr = getState().currentContent.split(/\r?\n/);
-        while (insertAt > 0 && arr[insertAt - 1].trim() === '') insertAt--;
-        // Replace single empty placeholder line (e.g. "- `–` ") if present at section tail
-        if (insertAt > 0 && /^\s*-\s*(?:\[[ xX~]\]\s*(?:•\s*)?|`?(?:–|○|\*)`?\s*)?$/.test(arr[insertAt - 1])) {
-          arr.splice(insertAt - 1, 1, ...linesToInsert);
-        } else {
-          arr.splice(insertAt, 0, ...linesToInsert);
-        }
-        await saveNow(arr.join('\n'));
+        const saved = await withFileLock(docPath, async () => {
+          const raw = getLatestContent(docPath);
+          if (typeof raw !== 'string') return { ok: false };
+          const arr = raw.split(/\r?\n/);
+          let insertAt = Number(row.dataset.insert);
+          const renderedLines = String(docRendered ?? raw).split(/\r?\n/);
+          const section = findEnclosingH2(renderedLines, insertAt);
+          if (section && renderedLines.join('\n') !== arr.join('\n')) {
+            // Lines shifted since this row was drawn: add to the same section instead of a stale index
+            const secRe = new RegExp(`^${section.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`);
+            insertBlockIntoSection(arr, secRe, linesToInsert, `## ${section}`);
+            return persistFile(docPath, arr.join('\n'));
+          }
+          while (insertAt > 0 && arr[insertAt - 1].trim() === '') insertAt--;
+          // Replace single empty placeholder line (e.g. "- `–` ") if present at section tail
+          if (insertAt > 0 && /^\s*-\s*(?:\[[ xX~]\]\s*(?:•\s*)?|`?(?:–|○|\*)`?\s*)?$/.test(arr[insertAt - 1])) {
+            arr.splice(insertAt - 1, 1, ...linesToInsert);
+          } else {
+            arr.splice(insertAt, 0, ...linesToInsert);
+          }
+          return persistFile(docPath, arr.join('\n'));
+        });
+        if (!saved?.ok) return;
         renderCanvas();
         if (linesToInsert.length >= 2) {
           showToast(`${linesToInsert.length}건 추가되었습니다.`);
