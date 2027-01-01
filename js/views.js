@@ -5,7 +5,7 @@ import {
   extractBulletBlock, extractContextTag, formatBulletLine, formatMultilineQuickEntries,
   getOrderedContextKeys, insertBlockIntoSection, isValidDateStr, newDailyTemplate,
   nextMondayStr, parseBulletLine, parseFrontmatter, parseMultilineQuickItems,
-  prepareDailyReschedule, resolveRelativePath, setBulletStatusAndMove,
+  prepareDailyReschedule, removeBulletBlockFromLines, resolveRelativePath, setBulletStatusAndMove,
   setLineContextTag, sortPriorityFirst, stripContextTag, todayStr, togglePriorityLine
 } from './bujo-core.js';
 import {
@@ -183,6 +183,33 @@ export function createViewsController({
     const wk = formatWeekdayKo(targetDate);
     showToast(`${targetDate} ${wk}로 이동됨`, '열기', () => openFile(dstPath));
     return { ok: true, moved: true, dstPath };
+  }
+
+  async function deleteDailyItem({ srcPath, lineIndex, originalLine }) {
+    return withFileLock(srcPath, async () => {
+      const latestRaw = srcPath === getState().currentPath ? getState().currentContent : storage.filesMap.get(srcPath);
+      if (typeof latestRaw !== 'string') {
+        showToast('원본 문서를 찾을 수 없습니다.');
+        return { ok: false };
+      }
+      const lines = latestRaw.split(/\r?\n/);
+      let resolvedIdx = lineIndex;
+      if (typeof originalLine === 'string' && lines[resolvedIdx] !== originalLine) {
+        resolvedIdx = lines.indexOf(originalLine);
+      }
+      if (resolvedIdx < 0 || resolvedIdx >= lines.length || !parseBulletLine(lines[resolvedIdx])) {
+        showToast('삭제할 항목을 찾을 수 없습니다.');
+        return { ok: false };
+      }
+      const block = extractBulletBlock(lines, resolvedIdx);
+      const childCount = Math.max(0, block.length - 1);
+      const nextLines = removeBulletBlockFromLines(lines, resolvedIdx, block.length);
+      const res = await persistFile(srcPath, nextLines.join('\n'), { commitMsg: 'bujo: delete item' });
+      if (!res?.ok) return { ok: false };
+      renderCanvas();
+      showToast(childCount > 0 ? `항목과 하위 ${childCount}개 삭제됨` : '항목 삭제됨');
+      return { ok: true, childCount };
+    });
   }
 
   function makeNavBtn(item, badge = '') {
@@ -1590,6 +1617,8 @@ export function createViewsController({
         { label: '다음 월', date: dNextMon }
       ];
 
+      const originalLine = arr[idx];
+
       box.innerHTML =
         `<textarea class="inline-edit item-edit-text" rows="1" autocomplete="off"></textarea>` +
         `<div class="item-edit-date-row">` +
@@ -1603,9 +1632,12 @@ export function createViewsController({
           `<span class="item-edit-date-badge"></span>` +
         `</div>` +
         `<div class="item-edit-foot">` +
-          (canKeepTrace
-            ? `<label class="item-edit-trace" style="display:none"><input type="checkbox" class="item-edit-trace-chk" /><span>원본에 <code>&gt;</code> 이월 흔적 남기기</span></label>`
-            : `<span></span>`) +
+          `<div class="item-edit-left">` +
+            `<button type="button" class="micro-btn danger" data-ed-delete="1" title="이 항목 삭제">삭제</button>` +
+            (canKeepTrace
+              ? `<label class="item-edit-trace" style="display:none"><input type="checkbox" class="item-edit-trace-chk" /><span>원본에 <code>&gt;</code> 이월 흔적 남기기</span></label>`
+              : ``) +
+          `</div>` +
           `<div class="item-edit-btns">` +
             `<button type="button" class="micro-btn" data-ed-cancel="1">취소</button>` +
             `<button type="button" class="micro-btn primary" data-ed-save="1">저장</button>` +
@@ -1615,6 +1647,7 @@ export function createViewsController({
       const textInp = box.querySelector('.item-edit-text');
       const dateInp = box.querySelector('.item-edit-date-inp');
       const dateBadge = box.querySelector('.item-edit-date-badge');
+      const deleteBtn = box.querySelector('[data-ed-delete]');
       const traceWrap = box.querySelector('.item-edit-trace');
       const traceChk = box.querySelector('.item-edit-trace-chk');
       const saveBtn = box.querySelector('[data-ed-save]');
@@ -1639,6 +1672,7 @@ export function createViewsController({
             : formatWeekdayKo(selectedDate);
           dateBadge.classList.toggle('is-moved', moved);
         }
+        if (deleteBtn) deleteBtn.style.display = moved ? 'none' : '';
         if (traceWrap) traceWrap.style.display = moved ? 'inline-flex' : 'none';
         if (saveBtn) {
           saveBtn.textContent = moved
@@ -1695,6 +1729,48 @@ export function createViewsController({
         if (!res.moved) renderCanvas();
       };
 
+      const removeItem = async () => {
+        if (finished) return;
+        const latestRaw = curState.currentPath === getState().currentPath
+          ? getState().currentContent
+          : storage.filesMap.get(curState.currentPath);
+        const latestLines = typeof latestRaw === 'string' ? latestRaw.split(/\r?\n/) : arr;
+        let resolvedIdx = idx;
+        if (latestLines[resolvedIdx] !== originalLine) {
+          resolvedIdx = latestLines.indexOf(originalLine);
+        }
+        const block = resolvedIdx >= 0 ? extractBulletBlock(latestLines, resolvedIdx) : [originalLine];
+        const childCount = Math.max(0, block.length - 1);
+        const preview = (b.text || '').trim().replace(/\s+/g, ' ');
+        const shortPreview = preview.length > 40 ? `${preview.slice(0, 40)}…` : preview;
+        const message = childCount > 0
+          ? `'${shortPreview}' 항목과 하위 ${childCount}개 항목을 함께 삭제할까요?`
+          : (shortPreview ? `'${shortPreview}' 항목을 삭제할까요?` : '이 항목을 삭제할까요?');
+        const ok = await openConfirmDialog({
+          title: '항목 삭제',
+          message,
+          okText: '삭제',
+          danger: true
+        });
+        if (!ok || finished) return;
+        finished = true;
+        if (deleteBtn) deleteBtn.disabled = true;
+        if (saveBtn) saveBtn.disabled = true;
+        if (cancelBtn) cancelBtn.disabled = true;
+        const res = await deleteDailyItem({
+          srcPath: curState.currentPath,
+          lineIndex: idx,
+          originalLine
+        });
+        if (!res?.ok) {
+          finished = false;
+          if (deleteBtn) deleteBtn.disabled = false;
+          if (saveBtn) saveBtn.disabled = false;
+          if (cancelBtn) cancelBtn.disabled = false;
+        }
+      };
+
+      deleteBtn?.addEventListener('click', (e) => { e.stopPropagation(); void removeItem(); });
       saveBtn?.addEventListener('click', (e) => { e.stopPropagation(); void commit(); });
       cancelBtn?.addEventListener('click', (e) => { e.stopPropagation(); cancel(); });
       textInp.addEventListener('keydown', (ev) => {

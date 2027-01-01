@@ -532,11 +532,18 @@ pre.md-codeblock code { font-family: inherit; background: none; padding: 0; }
   display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;
   padding-top: 2px;
 }
+.item-edit-left { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .item-edit-trace {
   display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--bw-text-soft); cursor: pointer;
 }
 .item-edit-trace input { width: 14px; height: 14px; accent-color: var(--bw-accent); }
 .item-edit-btns { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; }
+.micro-btn.danger {
+  color: var(--bw-red); border-color: transparent; background: transparent; padding: 0 6px;
+}
+.micro-btn.danger:hover {
+  color: var(--bw-red); border-color: var(--bw-red); background: var(--bw-prio-bg);
+}
 .micro-btn.primary {
   background: var(--bw-text); color: var(--bw-bg); border-color: var(--bw-text); font-weight: 600;
 }
