@@ -12,7 +12,7 @@ import {
   buildContextChipHtml, buildPreviewListHtml, findHtmlCommentEndLine,
   formatAtLabelHtml, renderCalloutHtml, renderFrontmatterHtml, renderInline
 } from './markdown.js';
-import { bindDateJump, buildDateJumpHeaderHtml } from './date-jump.js';
+import { bindDateJump, buildDateJumpHeaderHtml, matchLogPath } from './date-jump.js';
 import { isSingleHttpUrl, resolveSmartLink } from './media.js';
 import {
   buildMonthWeeks, extractScheduledEventDays, getWeekIndexForDay,
@@ -853,6 +853,7 @@ export function createViewsController({
     const defCtx = storage.lastTreeInfo.defaultContext || '';
     const dailyMatch = st.currentPath.match(/^bujo\/daily\/(\d{4}-\d{2}-\d{2})\.md$/i);
     const monthlyMatch = st.currentPath.match(/^bujo\/(\d{4}-\d{2})\.md$/i);
+    const dateJump = matchLogPath(st.currentPath);
     let dateJumpInserted = false;
     const routineBar = dailyMatch && routineUi
       ? routineUi.buildQuietRoutineBarInfo(dailyMatch[1])
@@ -1061,12 +1062,11 @@ export function createViewsController({
       if (line.startsWith('# ')) {
         prevWasH1 = true;
         const titleHtml = renderInline(line.slice(2), inlineOpts);
-        const jumpKey = (dailyMatch || monthlyMatch)?.[1] || '';
-        if (jumpKey && !dateJumpInserted) {
+        if (dateJump && !dateJumpInserted) {
           dateJumpInserted = true;
           html += wrapBlk(buildDateJumpHeaderHtml({
-            mode: dailyMatch ? 'daily' : 'monthly',
-            current: jumpKey,
+            mode: dateJump.mode,
+            current: dateJump.key,
             titleHtml,
             paths: storage.filesMap.keys()
           }));
@@ -1335,7 +1335,7 @@ export function createViewsController({
     }
   }
 
-  const logPath = (mode, key) => (mode === 'daily' ? `bujo/daily/${key}.md` : `bujo/${key}.md`);
+  const logPath = (mode, key) => (mode === 'monthly' ? `bujo/${key}.md` : `bujo/${mode}/${key}.md`);
 
   async function createLog(mode, key) {
     const rel = logPath(mode, key);

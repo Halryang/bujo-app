@@ -622,7 +622,7 @@ body.item-reordering, body.item-reordering * { cursor: grabbing !important; user
 .add-submit-btn:hover { opacity: 0.88; }
 .add-date-suggest { margin: 2px 0 6px; padding-left: 4px; }
 
-/* Date Jump (daily/monthly title arrows + calendar popover) */
+/* Date Jump (daily/monthly/QT title arrows + calendar popover) */
 .date-jump { position: relative; display: flex; align-items: center; gap: 2px; margin: 0 0 10px -8px; }
 .date-jump .h1 { margin: 0; min-width: 0; }
 .blk:has(.date-jump.open) { z-index: 46; }
@@ -641,7 +641,7 @@ body.focus-mode .blk:has(.date-jump.open) { opacity: 1; }
   width: 36px; height: 40px; flex-shrink: 0; border-radius: 8px; color: var(--bw-text-soft);
   font-size: 22px; line-height: 1;
 }
-.dj-title:hover, .dj-arrow:hover:not(:disabled), .dj-cell:hover { background: var(--bw-hover); }
+.dj-title:hover, .dj-arrow:hover:not(:disabled), .dj-cell:hover:not(:disabled) { background: var(--bw-hover); }
 .dj-arrow:disabled { opacity: 0.3; cursor: default; }
 .dj-pop {
   display: none; position: absolute; left: 0; top: calc(100% + 5px); z-index: 46;
@@ -665,6 +665,7 @@ body.focus-mode .blk:has(.date-jump.open) { opacity: 1; }
   content: ''; position: absolute; left: 50%; bottom: 5px; width: 4px; height: 4px; margin-left: -2px;
   border-radius: 50%; background: var(--bw-accent);
 }
+.dj-cell:disabled { opacity: 0.45; cursor: default; }
 .dj-cell.is-today { box-shadow: inset 0 0 0 1px var(--bw-accent-bd); }
 .dj-cell.is-current { background: var(--bw-accent-bg); color: var(--bw-accent); }
 .dj-foot { display: flex; align-items: center; gap: 6px; min-height: 36px; margin-top: 8px; font-size: 13px; }
@@ -678,7 +679,7 @@ body.focus-mode .blk:has(.date-jump.open) { opacity: 1; }
   min-height: 34px; padding: 0 12px; border: 1px solid var(--bw-border-strong); border-radius: 8px;
   font-size: 13px; font-weight: 600; white-space: nowrap;
 }
-.dj-btn:hover { background: var(--bw-hover); }
+.dj-btn:hover:not(:disabled) { background: var(--bw-hover); }
 .dj-btn.primary { background: var(--bw-text); color: var(--bw-bg); border-color: var(--bw-text); }
 .dj-btn:disabled { opacity: 0.5; cursor: default; }
 
