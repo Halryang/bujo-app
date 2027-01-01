@@ -83,6 +83,7 @@ export class BuJoStorage {
     this._writeQueues = new Map();  // per-path Promise serialization queue
     this._flushingOutbox = false;
     this._outboxCount = 0;
+    this._quietAuth = false;
 
     this.lastTreeInfo = {
       today: todayStr(),
@@ -215,6 +216,37 @@ export class BuJoStorage {
     this.assetShaMap.clear();
   }
 
+  // Keeps a rejected old token from reopening the settings dialog over what the user is typing
+  setQuietAuth(on) {
+    this._quietAuth = Boolean(on);
+  }
+
+  isVaultChange({ repo, branch }) {
+    if (!this.gh.repo) return false;
+    const key = (r, b) => `${String(r || '').trim().toLowerCase()}#${String(b || '').trim() || 'main'}`;
+    return key(repo, branch) !== key(this.gh.repo, this.gh.branch);
+  }
+
+  // Delivers everything still waiting to the currently connected repo. Returns how many could not be sent.
+  async settleWrites() {
+    await Promise.allSettled([...this._writeQueues.values()]);
+    if (this._outboxCount > 0) await this.flushOutbox();
+    return this._outboxCount;
+  }
+
+  // Forgets every cached document and queued write so nothing can leak into another repo
+  async resetVault() {
+    this.gh.lastHeadSha = '';
+    this.gh.blobCache.clear();
+    this.clearAssetUrls();
+    this.filesMap.clear();
+    this.versionMap.clear();
+    this.metaMap.clear();
+    this._outboxCount = 0;
+    this.onOutboxChange(0);
+    await this._idb.clearAll();
+  }
+
   clearGhConfig() {
     this._ls.removeItem('bw_gh_token');
     this._ls.removeItem('bw_gh_repo');
@@ -232,16 +264,8 @@ export class BuJoStorage {
     this.gh.autoCommitEmail = '';
     this.gh.autoCommitName = '';
     this.gh.autoCommitRepo = '';
-    this.gh.lastHeadSha = '';
     this._identityPromise = null;
-    this.gh.blobCache.clear();
-    this.clearAssetUrls();
-    this.filesMap.clear();
-    this.versionMap.clear();
-    this.metaMap.clear();
-    this._outboxCount = 0;
-    this.onOutboxChange(0);
-    this._idb.clearAll().catch((err) => console.warn('[storage] clearAll IDB failed:', err));
+    this.resetVault().catch((err) => console.warn('[storage] clearAll IDB failed:', err));
   }
 
   async clearOutboxItem(relPath) {
@@ -320,7 +344,7 @@ export class BuJoStorage {
     if (res.status === 401) {
       const e = new Error('GitHub 토큰이 유효하지 않습니다.');
       e.status = 401;
-      if (!suppressAuthPrompt) this.onNeedAuth(true);
+      if (!suppressAuthPrompt && !this._quietAuth) this.onNeedAuth(true);
       throw e;
     }
     if (res.status === 403) {
@@ -338,7 +362,7 @@ export class BuJoStorage {
       }
       const e = new Error('GitHub 접근 권한 오류 (403) — 저장소 권한을 확인해 주세요.');
       e.status = 403;
-      if (!suppressAuthPrompt) this.onNeedAuth(true);
+      if (!suppressAuthPrompt && !this._quietAuth) this.onNeedAuth(true);
       throw e;
     }
     return res;
@@ -816,6 +840,7 @@ export class BuJoStorage {
     const resolvedExpected = forceOverwrite ? null : (expectedVersion ?? this.versionMap.get(relPath) ?? null);
     const payload = { path: relPath, content: strContent };
     if (resolvedExpected) payload.expectedMtime = resolvedExpected;
+    if (forceOverwrite) payload.force = true;
     const payloadStr = JSON.stringify(payload);
     let res;
     try {

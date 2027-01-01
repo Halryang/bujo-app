@@ -38,6 +38,7 @@ export function createViewsController({
   flushPendingSave,
   scheduleSave,
   appendEntryToFile,
+  ensureDoc,
   openFile,
   openContextsView,
   openAnnualView,
@@ -1362,16 +1363,13 @@ export function createViewsController({
 
   async function createLog(mode, key) {
     const rel = logPath(mode, key);
-    // Another device's sync may have brought the file in while the popover was open
-    if (!storage.filesMap.has(rel)) {
-      const content = mode === 'daily'
-        ? newDailyTemplate(key)
-        : newMonthlyTemplate(key, storage.filesMap.get('bujo/future.md') || '', habitsUi.findLatestMonthlyContent(key));
-      const res = await persistFile(rel, content, { commitMsg: `bujo: create ${mode} ${key}` });
-      if (!res?.ok) {
-        if (!res?.conflict) showToast('기록을 만들지 못했습니다. 잠시 후 다시 시도해 주세요.');
-        return false;
-      }
+    const res = await ensureDoc(rel, () => (mode === 'daily'
+      ? newDailyTemplate(key)
+      : newMonthlyTemplate(key, storage.filesMap.get('bujo/future.md') || '', habitsUi.findLatestMonthlyContent(key))
+    ), { commitMsg: `bujo: create ${mode} ${key}` });
+    if (!res?.ok) {
+      if (!res?.conflict) showToast('기록을 만들지 못했습니다. 잠시 후 다시 시도해 주세요.');
+      return false;
     }
     await openFile(rel);
     return true;

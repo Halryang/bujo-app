@@ -35,6 +35,7 @@ export function createRoutineUiController({
   withFileLock,
   persistFile,
   appendEntryToFile,
+  ensureDoc,
   habitsUi,
   maybeScheduleRecurringTask,
   openFile,
@@ -925,9 +926,8 @@ export function createRoutineUiController({
     try {
       const rel = `bujo/daily/${targetDate}.md`;
       if (phase === 'am') {
-        if (!storage.filesMap.has(rel)) {
-          await persistFile(rel, newDailyTemplate(targetDate), { commitMsg: `bujo: create daily ${targetDate}` });
-        }
+        const made = await ensureDoc(rel, () => newDailyTemplate(targetDate), { commitMsg: `bujo: create daily ${targetDate}` });
+        if (!made?.ok) return;
         markRoutineFlag('done', 'am', targetDate);
         const snap = extractDailyRoutineSnapshot(getDailyContent(targetDate), targetDate);
         closeRoutineModal();

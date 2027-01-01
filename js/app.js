@@ -206,6 +206,8 @@ const habitsUi = createHabitsUiController({
   storage,
   withFileLock,
   persistFile,
+  fetchIfMissing,
+  ensureDoc,
   getState,
   renderCanvas: () => views.renderCanvas(),
   openFile,
@@ -220,6 +222,8 @@ const modals = createModalsController({
   withFileLock,
   persistFile,
   appendEntryToFile,
+  fetchIfMissing,
+  flushPendingSave,
   findLatestMonthlyContent: habitsUi.findLatestMonthlyContent,
   openFile,
   renderCanvas: () => views.renderCanvas(),
@@ -238,6 +242,7 @@ const routineUi = createRoutineUiController({
   withFileLock,
   persistFile,
   appendEntryToFile,
+  ensureDoc,
   habitsUi,
   maybeScheduleRecurringTask: (...args) => modals.maybeScheduleRecurringTask(...args),
   openFile,
@@ -255,6 +260,7 @@ const views = createViewsController({
   flushPendingSave,
   scheduleSave,
   appendEntryToFile,
+  ensureDoc,
   openFile,
   openContextsView,
   openAnnualView,
@@ -389,8 +395,29 @@ function syncCurrentVersionFromStorage() {
   }
 }
 
+// A file missing from memory may already exist (written by another device or a background sync).
+// Loads it in that case so callers extend it instead of creating a blank one over it.
+async function fetchIfMissing(relPath) {
+  if (storage.filesMap.has(relPath)) return true;
+  const res = await storage.readFile(relPath, { forceRemote: true }).catch((err) => {
+    console.debug('[app] existence check skipped:', err?.message || err);
+    return null;
+  });
+  if (!res?.ok) return false;
+  rebuildVaultAndNav();
+  return true;
+}
+
+async function ensureDoc(relPath, makeContent, opts = {}) {
+  return withFileLock(relPath, async () => {
+    if (await fetchIfMissing(relPath)) return { ok: true, existed: true };
+    return persistFile(relPath, makeContent(), opts);
+  });
+}
+
 async function appendEntryToFile(targetPath, entryLines, { secRegex = /^할\s*일$/, fallbackHeading = '## 할 일', createTemplateFn = null } = {}) {
   return withFileLock(targetPath, async () => {
+    if (createTemplateFn) await fetchIfMissing(targetPath);
     let content = storage.filesMap.get(targetPath);
     let created = false;
     if (typeof content !== 'string') {
@@ -525,6 +552,10 @@ async function openAnnualView(year) {
 }
 
 function resetAppAfterLogout() {
+  if (saveTimer !== null) { clearTimeout(saveTimer); saveTimer = null; }
+  pendingSave = null;
+  clearPendingDraft();
+  state.viewMode = 'file';
   state.vault = null;
   state.currentPath = '';
   state.currentContent = '';
@@ -705,9 +736,8 @@ document.getElementById('btnNewDaily')?.addEventListener('click', async () => {
   closeMobileDrawer();
   const today = storage.lastTreeInfo.today || todayStr();
   const rel = `bujo/daily/${today}.md`;
-  if (!storage.filesMap.has(rel)) {
-    await persistFile(rel, newDailyTemplate(today), { commitMsg: `bujo: create daily ${today}` });
-  }
+  const made = await ensureDoc(rel, () => newDailyTemplate(today), { commitMsg: `bujo: create daily ${today}` });
+  if (!made?.ok) return;
   await openFile(rel);
 });
 
@@ -715,9 +745,8 @@ document.getElementById('btnNewQt')?.addEventListener('click', async () => {
   closeMobileDrawer();
   const today = storage.lastTreeInfo.today || todayStr();
   const rel = `bujo/qt/${today}.md`;
-  if (!storage.filesMap.has(rel)) {
-    await persistFile(rel, newQtTemplate(today), { commitMsg: `bujo: create qt ${today}` });
-  }
+  const made = await ensureDoc(rel, () => newQtTemplate(today), { commitMsg: `bujo: create qt ${today}` });
+  if (!made?.ok) return;
   await openFile(rel);
 });
 
@@ -725,11 +754,13 @@ document.getElementById('btnNewMonthly')?.addEventListener('click', async () => 
   closeMobileDrawer();
   const ym = (storage.lastTreeInfo.today || todayStr()).slice(0, 7);
   const rel = `bujo/${ym}.md`;
-  if (!storage.filesMap.has(rel)) {
-    const fut = storage.filesMap.get('bujo/future.md') || '';
-    await persistFile(rel, newMonthlyTemplate(ym, fut, habitsUi.findLatestMonthlyContent(ym)), { commitMsg: `bujo: create monthly ${ym}` });
-    showToast(`${ym} 월간 로그 생성 완료 (퓨처 로그 일정 반영)`);
-  }
+  const made = await ensureDoc(
+    rel,
+    () => newMonthlyTemplate(ym, storage.filesMap.get('bujo/future.md') || '', habitsUi.findLatestMonthlyContent(ym)),
+    { commitMsg: `bujo: create monthly ${ym}` }
+  );
+  if (!made?.ok) return;
+  if (!made.existed) showToast(`${ym} 월간 로그 생성 완료 (퓨처 로그 일정 반영)`);
   await openFile(rel);
 });
 

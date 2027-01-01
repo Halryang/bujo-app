@@ -15,7 +15,7 @@ import {
   normalizeWorkoutCodes, renderWorkoutSvg, resetWorkoutColors, saveWorkoutColors
 } from './workout.js';
 
-export function createHabitsUiController({ storage, withFileLock, persistFile, getState, renderCanvas, openFile, onOpenAnnual }) {
+export function createHabitsUiController({ storage, withFileLock, persistFile, fetchIfMissing, ensureDoc, getState, renderCanvas, openFile, onOpenAnnual }) {
   let habitDailyOffset = 0; // 0 = viewed daily date, -1 = previous day
   let habitSkipMode = false;
   const habitMobileWeekByMonth = new Map(); // ym -> weekIdx
@@ -111,6 +111,7 @@ export function createHabitsUiController({ storage, withFileLock, persistFile, g
   async function mutateMonthlyHabits(targetYm, mutatorFn, commitMsg = '') {
     const monthlyPath = `bujo/${targetYm}.md`;
     return withFileLock(monthlyPath, async () => {
+      await fetchIfMissing(monthlyPath);
       const st = getState();
       let baseContent = storage.filesMap.get(monthlyPath);
       if (monthlyPath === st.currentPath && st.currentContent) {
@@ -301,14 +302,12 @@ export function createHabitsUiController({ storage, withFileLock, persistFile, g
         e.stopPropagation();
         const targetYm = e.currentTarget.dataset.habitJumpYm;
         const monthlyPath = `bujo/${targetYm}.md`;
-        if (!storage.filesMap.has(monthlyPath)) {
-          const fut = storage.filesMap.get('bujo/future.md') || '';
-          const res = await persistFile(monthlyPath, newMonthlyTemplate(targetYm, fut, findLatestMonthlyContent(targetYm)), {
-            commitMsg: `bujo: create monthly ${targetYm}`,
-            skipHabitAutoHook: true
-          });
-          if (!res || !res.ok) return;
-        }
+        const res = await ensureDoc(
+          monthlyPath,
+          () => newMonthlyTemplate(targetYm, storage.filesMap.get('bujo/future.md') || '', findLatestMonthlyContent(targetYm)),
+          { commitMsg: `bujo: create monthly ${targetYm}`, skipHabitAutoHook: true }
+        );
+        if (!res?.ok) return;
         scrollToHabitsOnOpen = true;
         await openFile(monthlyPath);
       });

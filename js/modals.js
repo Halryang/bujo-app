@@ -14,7 +14,7 @@ import {
   isSingleHttpUrl, resolveSmartLink
 } from './media.js';
 import {
-  clearPendingDraft, closeMobileDrawer, openPromptDialog, setSavePill, showToast
+  clearPendingDraft, closeMobileDrawer, openConfirmDialog, openPromptDialog, setSavePill, showToast
 } from './ui-helpers.js';
 
 const CAT_LABELS = { daily: '데일리', qt: 'QT', collections: '컬렉션', inbox: '인박스', weekly: '주간', core: '핵심' };
@@ -34,6 +34,8 @@ export function createModalsController({
   withFileLock,
   persistFile,
   appendEntryToFile,
+  fetchIfMissing,
+  flushPendingSave,
   findLatestMonthlyContent,
   openFile,
   renderCanvas,
@@ -547,6 +549,25 @@ export function createModalsController({
   // ============================================================
   // GitHub Settings Modal
   // ============================================================
+  // Queued writes belong to the connected repo: send them there first, and never drop them silently
+  async function confirmUnsentLoss(actionLabel) {
+    storage.setQuietAuth(true);
+    let unsent = 0;
+    try {
+      const typed = await flushPendingSave();
+      unsent = (await storage.settleWrites()) + (typed?.ok === false ? 1 : 0);
+    } finally {
+      storage.setQuietAuth(false);
+    }
+    if (!unsent) return true;
+    return openConfirmDialog({
+      title: `보내지 못한 기록 ${unsent}건`,
+      message: `${storage.gh.repo}에 아직 저장하지 못한 기록이 있습니다. 지금 ${actionLabel}하면 이 기록은 삭제됩니다.`,
+      okText: `삭제하고 ${actionLabel}`,
+      danger: true
+    });
+  }
+
   function openGhModal(required = false) {
     document.getElementById('ghRepoInp').value = storage.gh.repo;
     document.getElementById('ghBranchInp').value = storage.gh.branch;
@@ -869,24 +890,26 @@ export function createModalsController({
 
         if (noteType === 'daily') {
           targetPath = `bujo/daily/${dateVal}.md`;
+          await fetchIfMissing(targetPath);
           content = storage.filesMap.get(targetPath) || newDailyTemplate(dateVal);
         } else if (noteType === 'monthly') {
           const ym = dateVal.slice(0, 7);
           targetPath = `bujo/${ym}.md`;
           const fut = storage.filesMap.get('bujo/future.md') || '';
+          await fetchIfMissing(targetPath);
           content = storage.filesMap.get(targetPath) || newMonthlyTemplate(ym, fut, findLatestMonthlyContent(ym));
         } else if (noteType === 'inbox') {
           if (!title) { showToast('노트 제목을 입력해 주세요.'); return; }
           const slug = slugifyFilename(title, 'inbox');
           targetPath = `bujo/inbox/${slug}.md`;
           let n = 2;
-          while (storage.filesMap.has(targetPath)) { targetPath = `bujo/inbox/${slug}-${n++}.md`; }
+          while (await fetchIfMissing(targetPath)) { targetPath = `bujo/inbox/${slug}-${n++}.md`; }
         } else if (noteType === 'collection') {
           if (!title) { showToast('컬렉션 제목을 입력해 주세요.'); return; }
           const slug = slugifyFilename(title, 'col');
           targetPath = `bujo/collections/${slug}.md`;
           let n = 2;
-          while (storage.filesMap.has(targetPath)) { targetPath = `bujo/collections/${slug}-${n++}.md`; }
+          while (await fetchIfMissing(targetPath)) { targetPath = `bujo/collections/${slug}-${n++}.md`; }
         }
 
         const imgLines = [];
@@ -966,9 +989,9 @@ export function createModalsController({
         settingsBtn.addEventListener('click', () => openGhModal(false));
       }
       document.getElementById('btnGhCancel')?.addEventListener('click', () => document.getElementById('ghModal').classList.remove('open'));
-      document.getElementById('btnGhLogout')?.addEventListener('click', () => {
+      document.getElementById('btnGhLogout')?.addEventListener('click', async () => {
+        if (!(await confirmUnsentLoss('연결 해제'))) return;
         storage.clearGhConfig();
-        clearPendingDraft();
         resetAppAfterLogout();
         openGhModal(true);
       });
@@ -989,6 +1012,15 @@ export function createModalsController({
         errEl.textContent = '연결 확인 중...';
         try {
           const headSha = await storage.verifyGhConnection({ repo, branch, token });
+          if (storage.isVaultChange({ repo, branch })) {
+            errEl.textContent = '보내지 않은 기록을 기존 저장소에 먼저 저장하는 중...';
+            if (!(await confirmUnsentLoss('저장소 전환'))) {
+              errEl.textContent = '전환을 취소했습니다. 기존 저장소에 그대로 연결되어 있습니다.';
+              return;
+            }
+            await storage.resetVault();
+            resetAppAfterLogout();
+          }
           storage.saveGhConfig({ repo, branch, token, defaultContext: defCtx, commitEmail });
           storage.setExternalPreviewEnabled(extPreview);
           storage.gh.lastHeadSha = headSha;
