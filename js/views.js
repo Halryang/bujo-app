@@ -929,7 +929,7 @@ export function createViewsController({
       const pad = Math.min(b.indent.length * 10, 40);
       const stateCls = b.kind === 'done' ? 'done' : (b.kind === 'canceled' ? 'canceled' : '');
       const isTaskKind = b.kind === 'todo' || b.kind === 'priority' || b.kind === 'done' || b.kind === 'canceled' || b.kind === 'migrated' || b.kind === 'scheduled';
-      const ctxTag = isTaskKind ? extractContextTag(b.text) : '';
+      const ctxTag = (isTaskKind || groupedInContext) ? extractContextTag(b.text) : '';
       const displayRaw = (!st.currentReadonly && ctxTag) ? stripContextTag(b.text) : b.text;
       const isEmptyBullet = !displayRaw.trim();
       const prioPrefix = (b.kind === 'done' && b.priority) ? `<span class="prio-star" title="중요 항목">*</span>` : '';

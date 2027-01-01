@@ -9,6 +9,50 @@ import { clampPopover } from './ui-helpers.js';
 export function createContextDragController({ storage, getCurrentPath, onMoveContext, onReorderItem, onMoveToSection }) {
   let activeDrag = null; // { task, rowEl, ghostBaseText, activeCtxZone, activeItemDrop, activeSectionDrop }
   let lastDragEndedAt = 0;
+  let lastPointer = { x: 0, y: 0 };
+  let autoScrollRaf = 0;
+
+  function stopAutoScroll() {
+    if (autoScrollRaf) {
+      cancelAnimationFrame(autoScrollRaf);
+      autoScrollRaf = 0;
+    }
+  }
+
+  function startAutoScroll() {
+    if (autoScrollRaf) return;
+    const step = () => {
+      if (!activeDrag) {
+        autoScrollRaf = 0;
+        return;
+      }
+      const scrollEl = document.querySelector('.canvas-wrap') || document.scrollingElement;
+      if (scrollEl) {
+        const rect = scrollEl.getBoundingClientRect ? scrollEl.getBoundingClientRect() : { top: 0, bottom: window.innerHeight, height: window.innerHeight };
+        const edge = Math.min(76, Math.max(54, rect.height * 0.14));
+        const overDock = Boolean(activeDrag.activeCtxZone?.closest('#ctxDragDock'));
+        let delta = 0;
+
+        if (lastPointer.y < rect.top + edge) {
+          const ratio = Math.min(1, Math.max(0.15, (rect.top + edge - lastPointer.y) / edge));
+          delta = -Math.ceil(ratio * 14);
+        } else if (!overDock && lastPointer.y > rect.bottom - edge) {
+          const ratio = Math.min(1, Math.max(0.15, (lastPointer.y - (rect.bottom - edge)) / edge));
+          delta = Math.ceil(ratio * 14);
+        }
+
+        if (delta !== 0) {
+          const prevTop = scrollEl.scrollTop;
+          scrollEl.scrollTop += delta;
+          if (scrollEl.scrollTop !== prevTop) {
+            applyTargetHighlight(resolveDropTarget(lastPointer.x, lastPointer.y, activeDrag.task));
+          }
+        }
+      }
+      autoScrollRaf = requestAnimationFrame(step);
+    };
+    autoScrollRaf = requestAnimationFrame(step);
+  }
 
   function clearDragHighlights() {
     document.querySelectorAll('.drag-over, .drop-before, .drop-after, .drop-child, .drop-section').forEach((el) => {
@@ -53,13 +97,12 @@ export function createContextDragController({ storage, getCurrentPath, onMoveCon
     for (const h of hits) {
       if (h === ghostEl || ghostEl?.contains(h)) continue;
 
-      if (task.allowCtx) {
-        const z = h.closest('[data-ctx-drop]');
-        if (z) {
-          if (!z.classList.contains('ctx-group-zone')) {
-            return { kind: 'ctx', zone: z };
-          }
-          if (!groupZoneHit) groupZoneHit = z;
+      const z = h.closest('[data-ctx-drop]');
+      if (z) {
+        if (!z.classList.contains('ctx-group-zone')) {
+          if (task.allowCtx) return { kind: 'ctx', zone: z };
+        } else if (!groupZoneHit && sameDoc) {
+          groupZoneHit = z;
         }
       }
 
@@ -126,10 +169,10 @@ export function createContextDragController({ storage, getCurrentPath, onMoveCon
       }
     }
 
-    if (groupZoneHit && task.allowCtx) {
+    if (groupZoneHit && sameDoc) {
       const zoneCtx = groupZoneHit.dataset.ctxDrop || '';
-      if (zoneCtx !== (task.fromCtx || '')) {
-        return { kind: 'ctx', zone: groupZoneHit };
+      if (zoneCtx !== (task.fromCtx || '') || !task.allowCtx) {
+        return { kind: 'ctx', zone: groupZoneHit, isGroupZone: true };
       }
     }
 
@@ -278,10 +321,13 @@ export function createContextDragController({ storage, getCurrentPath, onMoveCon
             ghostEl.classList.add('show');
           }
 
+          lastPointer = { x: cx, y: cy };
           applyTargetHighlight(resolveDropTarget(cx, cy, task));
+          startAutoScroll();
         };
 
         const cleanupListeners = () => {
+          stopAutoScroll();
           clearTimeout(holdTimer);
           holdTimer = null;
           window.removeEventListener('pointermove', onPointerMove, true);
@@ -291,6 +337,7 @@ export function createContextDragController({ storage, getCurrentPath, onMoveCon
         };
 
         const finishVisuals = () => {
+          stopAutoScroll();
           const snapshot = activeDrag;
           activeDrag = null;
           document.body.classList.remove('ctx-dragging', 'item-reordering');
@@ -313,6 +360,7 @@ export function createContextDragController({ storage, getCurrentPath, onMoveCon
           }
 
           if (moveEv.cancelable) moveEv.preventDefault();
+          lastPointer = { x: moveEv.clientX, y: moveEv.clientY };
           if (ghostEl) {
             ghostEl.style.left = `${moveEv.clientX}px`;
             ghostEl.style.top = `${moveEv.clientY}px`;
@@ -339,15 +387,18 @@ export function createContextDragController({ storage, getCurrentPath, onMoveCon
           if (!snapshot) return;
 
           const { task, activeCtxZone, activeItemDrop, activeSectionDrop } = snapshot;
-          if (activeCtxZone && task.allowCtx) {
-            await onMoveContext(task, activeCtxZone.dataset.ctxDrop || '');
+          if (activeCtxZone) {
+            const isGroupZone = activeCtxZone.classList.contains('ctx-group-zone');
+            if (task.allowCtx || isGroupZone) {
+              await onMoveContext(task, activeCtxZone.dataset.ctxDrop || '', { ensureTodoSection: isGroupZone });
+            }
           } else if (activeItemDrop && onReorderItem) {
             await onReorderItem({
               path: task.path,
               srcIndex: task.lineIndex,
               targetIndex: activeItemDrop.lineIndex,
               placement: activeItemDrop.placement,
-              targetContext: task.allowCtx ? activeItemDrop.targetContext : undefined
+              targetContext: activeItemDrop.targetContext
             });
           } else if (activeSectionDrop && onMoveToSection) {
             await onMoveToSection({

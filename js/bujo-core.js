@@ -593,13 +593,18 @@ export function moveBulletBlockToTarget(lines, srcIdx, targetIdx, placement = 'a
   return { ok: true, changed, lines: next, newIndex: insertIdx, blockLength: movedBlock.length };
 }
 
-export function moveBulletBlockToSection(lines, srcIdx, h2LineIdx) {
+export function moveBulletBlockToSection(lines, srcIdx, h2LineIdx, { targetContext } = {}) {
   if (!Array.isArray(lines)) return { ok: false, reason: 'invalid-lines' };
   if (srcIdx < 0 || srcIdx >= lines.length || h2LineIdx < 0 || h2LineIdx >= lines.length) {
     return { ok: false, reason: 'out-of-range' };
   }
-  if (!parseBulletLine(lines[srcIdx])) return { ok: false, reason: 'not-bullet' };
-  if (!/^##\s+/.test(lines[h2LineIdx])) return { ok: false, reason: 'not-h2' };
+  const srcParsed = parseBulletLine(lines[srcIdx]);
+  if (!srcParsed) return { ok: false, reason: 'not-bullet' };
+  const h2Match = lines[h2LineIdx].match(/^##\s+(.+)$/);
+  if (!h2Match) return { ok: false, reason: 'not-h2' };
+  const targetTitle = h2Match[1].trim();
+  const isNonTodoSection = /^(?:메모(?:\s*·\s*회고)?|일정(?:\s*·\s*핵심)?)$/.test(targetTitle);
+  const isNoteOrEvent = srcParsed.kind === 'note' || srcParsed.kind === 'event' || srcParsed.kind === 'plain';
 
   const srcBlock = extractBulletBlock(lines, srcIdx);
   const getIndentLevel = (ln) => {
@@ -607,10 +612,18 @@ export function moveBulletBlockToSection(lines, srcIdx, h2LineIdx) {
     return Math.ceil(raw.length / 2);
   };
   const srcBaseLevel = getIndentLevel(srcBlock[0]);
-  const movedBlock = srcBlock.map((ln) => {
+  const movedBlock = srcBlock.map((ln, idx) => {
     const relLevel = Math.max(0, getIndentLevel(ln) - srcBaseLevel);
     const nextLevel = Math.min(3, relLevel);
-    return `${'  '.repeat(nextLevel)}${ln.replace(/^\s*/, '')}`;
+    let outLine = `${'  '.repeat(nextLevel)}${ln.replace(/^\s*/, '')}`;
+    if (idx === 0) {
+      if (typeof targetContext === 'string') {
+        outLine = setLineContextTag(outLine, targetContext);
+      } else if (isNonTodoSection && isNoteOrEvent) {
+        outLine = setLineContextTag(outLine, '');
+      }
+    }
+    return outLine;
   });
 
   const next = lines.slice();

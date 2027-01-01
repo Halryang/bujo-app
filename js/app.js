@@ -2,9 +2,9 @@
 // Wires storage, views, modals, drag-and-drop, previews, habits UI, offline outbox & sync status.
 
 import {
-  baseName, buildVaultSummary, insertBlockIntoSection, moveBulletBlockToSection,
-  moveBulletBlockToTarget, newDailyTemplate, newMonthlyTemplate, newQtTemplate,
-  relativeAssetHref, setLineContextTag, todayStr
+  baseName, buildVaultSummary, findEnclosingH2, findH2Range, insertBlockIntoSection,
+  moveBulletBlockToSection, moveBulletBlockToTarget, newDailyTemplate, newMonthlyTemplate,
+  newQtTemplate, parseBulletLine, relativeAssetHref, setLineContextTag, todayStr
 } from './bujo-core.js';
 import { BuJoStorage, IS_GITHUB_MODE } from './storage.js';
 import { compressImage, extractYoutubeId, generateAssetFilename } from './media.js';
@@ -124,19 +124,35 @@ const previewCtrl = createPreviewController({
   isPreviewEnabled: () => state.previewEnabled
 });
 
-async function moveTaskToContext(task, targetCtx) {
+async function moveTaskToContext(task, targetCtx, { ensureTodoSection = false } = {}) {
   if (!task || !task.path || typeof task.lineIndex !== 'number') return;
   const nextCtx = targetCtx || '';
-  if (nextCtx === (task.fromCtx || '')) return;
 
   return withFileLock(task.path, async () => {
     const content = task.path === state.currentPath ? state.currentContent : storage.filesMap.get(task.path);
     if (typeof content !== 'string') return;
     const arr = content.split(/\r?\n/);
     if (task.lineIndex < 0 || task.lineIndex >= arr.length) return;
-    arr[task.lineIndex] = setLineContextTag(arr[task.lineIndex], nextCtx);
 
-    const res = await persistFile(task.path, arr.join('\n'), { commitMsg: `bujo: context @${nextCtx || 'none'}` });
+    const parsed = parseBulletLine(arr[task.lineIndex]);
+    const enclosingH2 = findEnclosingH2(arr, task.lineIndex);
+    const inTodoSection = Boolean(enclosingH2 && /^(?:이달의\s+)?할\s*일$/.test(enclosingH2));
+    const isIndented = Boolean(parsed && parsed.indent && parsed.indent.length > 0);
+    const todoRange = (ensureTodoSection || isIndented) ? findH2Range(arr, /^(?:이달의\s+)?할\s*일$/) : null;
+
+    let nextContent = null;
+    if (todoRange && (!inTodoSection || isIndented)) {
+      const moved = moveBulletBlockToSection(arr, task.lineIndex, todoRange.headingIdx, { targetContext: nextCtx });
+      if (!moved.ok || !moved.changed) return;
+      nextContent = moved.lines.join('\n');
+    } else {
+      const updatedLine = setLineContextTag(arr[task.lineIndex], nextCtx);
+      if (updatedLine === arr[task.lineIndex]) return;
+      arr[task.lineIndex] = updatedLine;
+      nextContent = arr.join('\n');
+    }
+
+    const res = await persistFile(task.path, nextContent, { commitMsg: `bujo: context @${nextCtx || 'none'}` });
     if (res && res.ok) {
       showToast(nextCtx ? `@${nextCtx} 영역으로 이동됨` : '영역 태그 해제됨');
       views.renderCanvas();
