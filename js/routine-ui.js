@@ -12,6 +12,10 @@ import {
   getHabitCellState, isRestDay
 } from './habits.js';
 import {
+  WORKOUT_MAP, hexToRgba, isWorkoutHabit, normalizeWorkoutCodes,
+  normalizeWorkoutColors, renderWorkoutSvg
+} from './workout.js';
+import {
   AM_STEPS, PM_STEPS, RECOMMENDED_PRIORITY_LIMIT, REFLECTION_PROMPTS,
   applyDutyExemptAll, evaluateRoutinePrompt, extractDailyRoutineSnapshot,
   extractMonthlyOneThing, filterMigrationTasksBeforeDate,
@@ -510,6 +514,7 @@ export function createRoutineUiController({
         `</div>` +
       `</div>`;
 
+    const wColors = normalizeWorkoutColors(habitsUi.getWorkoutColors?.());
     const rowsHtml = habits.map((h, idx) => {
       const st = getHabitCellState(h, ym, day);
       const isRest = st === 'rest';
@@ -517,17 +522,30 @@ export function createRoutineUiController({
       const isSkip = st === 'skip';
       const autoHit = Boolean(h.auto && autoMap[h.auto]);
       const ruleLbl = formatRuleLabel(h.rule, h.weeklyTarget);
-      const stateBadge = isDone
-        ? `<span class="r-h-badge done">${autoHit ? '✦ 완료' : '✓ 완료'}</span>`
-        : (isSkip
-          ? `<span class="r-h-badge skip">~ 면제</span>`
-          : (isRest
-            ? `<span class="r-h-badge rest">휴무</span>`
-            : (autoHit ? `<span class="r-h-badge auto">✦ 감지됨</span>` : `<span class="r-h-badge empty">미완료</span>`)));
+      const isWorkout = isWorkoutHabit(h);
+      const wCodes = isWorkout ? normalizeWorkoutCodes(h.details?.get?.(day) || []) : [];
+
+      let stateBadge = '';
+      if (isWorkout && wCodes.length > 0) {
+        stateBadge = `<span class="r-w-badges">` + wCodes.map((c) => (
+          `<span class="w-yr-badge" style="color:${escapeAttr(wColors[c])};background:${hexToRgba(wColors[c], 0.14)};border-color:${hexToRgba(wColors[c], 0.36)}">` +
+            renderWorkoutSvg(c, wColors[c], 12) +
+            `<span>${escapeHtml(WORKOUT_MAP[c].name)}</span>` +
+          `</span>`
+        )).join('') + `</span>`;
+      } else if (isDone) {
+        stateBadge = `<span class="r-h-badge done">${autoHit ? '✦ 완료' : '✓ 완료'}</span>`;
+      } else if (isSkip) {
+        stateBadge = `<span class="r-h-badge skip">~ 면제</span>`;
+      } else if (isRest) {
+        stateBadge = `<span class="r-h-badge rest">휴무</span>`;
+      } else {
+        stateBadge = autoHit ? `<span class="r-h-badge auto">✦ 감지됨</span>` : `<span class="r-h-badge empty">${isWorkout ? '종목 선택' : '미완료'}</span>`;
+      }
 
       return (
         `<div class="r-habit-row ${st}">` +
-          `<button type="button" class="r-habit-main" data-r-habit-toggle="${idx}" ${isRest ? 'disabled' : ''}>` +
+          `<button type="button" class="r-habit-main" data-r-habit-toggle="${idx}"${isWorkout ? ' data-r-workout="1"' : ''} ${isRest ? 'disabled' : ''}>` +
             `<span class="r-h-emoji">${escapeHtml(h.emoji)}</span>` +
             `<span class="r-h-info">` +
               `<span class="r-h-name">${escapeHtml(h.name)}</span>` +
@@ -840,12 +858,14 @@ export function createRoutineUiController({
           h.skip.delete(day);
         } else {
           h.done.delete(day);
+          if (h.details) h.details.delete(day);
           h.skip.add(day);
           if (h.auto) habitsUi.setAutoHabitDismissed(h.auto, targetDate, true);
         }
       } else {
         if (h.done.has(day)) {
           h.done.delete(day);
+          if (h.details) h.details.delete(day);
           if (h.auto) habitsUi.setAutoHabitDismissed(h.auto, targetDate, true);
         } else {
           h.skip.delete(day);
@@ -1088,7 +1108,20 @@ export function createRoutineUiController({
       if (e.target.closest('[data-r-pm-defer-all]')) { void handlePmDeferAllTomorrow(); return; }
 
       const hToggle = e.target.closest('[data-r-habit-toggle]');
-      if (hToggle && !hToggle.disabled) { void handlePmHabitToggle(Number(hToggle.dataset.rHabitToggle), 'done'); return; }
+      if (hToggle && !hToggle.disabled) {
+        const idx = Number(hToggle.dataset.rHabitToggle);
+        if (hToggle.dataset.rWorkout === '1' && typeof habitsUi.openWorkoutPicker === 'function') {
+          habitsUi.openWorkoutPicker({
+            ym: targetDate.slice(0, 7),
+            day: Number(targetDate.slice(8, 10)),
+            habitIdx: idx,
+            onSaved: () => renderRoutineModal()
+          });
+          return;
+        }
+        void handlePmHabitToggle(idx, 'done');
+        return;
+      }
 
       const hSkip = e.target.closest('[data-r-habit-skip]');
       if (hSkip && !hSkip.disabled) { void handlePmHabitToggle(Number(hSkip.dataset.rHabitSkip), 'skip'); return; }

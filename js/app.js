@@ -29,7 +29,10 @@ const state = {
   currentVersion: null,
   currentReadonly: false,
   rawMode: false,
-  viewMode: 'file', // 'file' | 'contexts'
+  viewMode: 'file', // 'file' | 'contexts' | 'annual'
+  annualYear: Number((todayStr() || '2027-01-01').slice(0, 4)),
+  annualSelectedDate: '',
+  annualFilterCode: null,
   activeContextFilter: 'all',
   ctxPriorityOnly: false,
   docGroupByContext: localStorage.getItem('bw_ctx_group') !== '0',
@@ -69,7 +72,7 @@ const storage = new BuJoStorage({
   onNeedAuth: (req) => modals.openGhModal(req),
   onOutboxChange: (count) => {
     updateSyncStatusBar();
-    if (count > 0 && state.viewMode === 'file' && state.currentPath && !state.rawMode) {
+    if (count > 0 && !state.rawMode && (state.viewMode === 'annual' || (state.viewMode === 'file' && state.currentPath))) {
       views.renderCanvas();
     }
   }
@@ -152,7 +155,8 @@ const habitsUi = createHabitsUiController({
   persistFile,
   getState,
   renderCanvas: () => views.renderCanvas(),
-  openFile
+  openFile,
+  onOpenAnnual: (year) => { void openAnnualView(year); }
 });
 
 const modals = createModalsController({
@@ -200,6 +204,7 @@ const views = createViewsController({
   appendEntryToFile,
   openFile,
   openContextsView,
+  openAnnualView,
   openMigrateModal: modals.openMigrateModal,
   rebuildVaultAndNav,
   triggerManualSync,
@@ -396,6 +401,8 @@ async function loadVault(selectPath = '', { forceRemote = false } = {}) {
     await openFile(target);
   } else if (state.viewMode === 'contexts') {
     views.renderContextsCanvas();
+  } else if (state.viewMode === 'annual') {
+    views.renderCanvas();
   }
 }
 
@@ -403,7 +410,7 @@ async function openFile(path, { forceRemote = false } = {}) {
   const flushRes = await flushPendingSave();
   if (flushRes && !flushRes.ok) return;
   const prevPath = state.currentPath;
-  const wasContexts = state.viewMode === 'contexts';
+  const wasNonFile = state.viewMode !== 'file';
   state.viewMode = 'file';
   state.docContextFilter = 'all';
   state.docPriorityOnly = false;
@@ -427,7 +434,7 @@ async function openFile(path, { forceRemote = false } = {}) {
   views.renderNav();
   views.renderCanvas();
 
-  if (prevPath !== state.currentPath || wasContexts) {
+  if (prevPath !== state.currentPath || wasNonFile) {
     const wrap = document.getElementById('canvasWrap');
     if (wrap) wrap.scrollTop = 0;
   }
@@ -448,6 +455,27 @@ async function openContextsView(filter = 'all', { keepPriorityFilter = false } =
   setSavePill('');
   views.renderNav();
   views.renderContextsCanvas();
+  const wrap = document.getElementById('canvasWrap');
+  if (wrap) wrap.scrollTop = 0;
+}
+
+async function openAnnualView(year) {
+  const flushRes = await flushPendingSave();
+  if (flushRes && !flushRes.ok) return;
+  const fallbackYear = Number((storage.lastTreeInfo?.today || todayStr()).slice(0, 4));
+  const nextYear = Number(year) || fallbackYear;
+  if (state.annualYear !== nextYear) {
+    state.annualSelectedDate = '';
+  }
+  state.viewMode = 'annual';
+  state.annualYear = nextYear;
+  state.rawMode = false;
+  document.getElementById('btnRaw')?.classList.remove('active');
+  document.getElementById('docPath').textContent = 'habits/';
+  document.getElementById('docName').textContent = `${state.annualYear}년 연간 운동`;
+  setSavePill('');
+  views.renderNav();
+  views.renderCanvas();
   const wrap = document.getElementById('canvasWrap');
   if (wrap) wrap.scrollTop = 0;
 }
@@ -532,7 +560,7 @@ function closeMoreMenu() {
 }
 
 async function toggleRawMode() {
-  if (state.viewMode === 'contexts') { showToast('개별 문서에서 MD 원문을 열 수 있습니다.'); return; }
+  if (state.viewMode === 'contexts' || state.viewMode === 'annual') { showToast('개별 문서에서 MD 원문을 열 수 있습니다.'); return; }
   const flushRes = await flushPendingSave();
   if (flushRes && !flushRes.ok) return;
   state.rawMode = !state.rawMode;
@@ -681,6 +709,7 @@ document.addEventListener('keydown', (e) => {
     modals.closeComposeModal();
     modals.closeConflictModal();
     habitsUi.closeHabitModal();
+    habitsUi.closeWorkoutPicker();
     routineUi.closeRoutineModal();
     document.querySelectorAll('.ctx-chip-wrap.open').forEach((w) => w.classList.remove('open'));
   }
@@ -805,7 +834,7 @@ let lastLocalSyncAt = 0;
 
 function isUserActivelyEditing() {
   if (saveTimer !== null || pendingSave !== null || state.rawMode || dragCtrl.isDragging()) return true;
-  if (document.querySelector('.modal-overlay.open')) return true;
+  if (document.querySelector('.modal-overlay.open, .w-picker-backdrop.open')) return true;
   const active = document.activeElement;
   if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.isContentEditable)) return true;
   if (document.querySelector('.ctx-chip-wrap.open, .triage-wrap.picker-open, .triage-wrap.col-open')) return true;
@@ -822,6 +851,10 @@ async function applyLatestQuiet() {
   updateSyncStatusBar();
   if (state.viewMode === 'contexts') {
     if (res.changedCount > 0) { views.renderContextsCanvas(); return true; }
+    return false;
+  }
+  if (state.viewMode === 'annual') {
+    if (res.changedCount > 0) { views.renderCanvas(); return true; }
     return false;
   }
   if (state.currentPath && storage.filesMap.has(state.currentPath)) {

@@ -2,6 +2,11 @@
 // Zero DOM / window globals; all user-supplied text is escaped before HTML output.
 
 import { escapeAttr, escapeHtml, findH2Range } from './bujo-core.js';
+import {
+  WORKOUT_MAP, formatWorkoutCodes, getWorkoutMarkerBackground, hexToRgba,
+  isWorkoutHabit, normalizeWorkoutCodes, normalizeWorkoutColors,
+  parseWorkoutCodes, renderWorkoutCalendarHtml, renderWorkoutSvg
+} from './workout.js';
 
 export const HABIT_EMOJI_PRESETS = ['🙏', '📖', '💪', '📚', '✍️', '🏃', '💧', '🧘', '💊', '🎯'];
 
@@ -143,17 +148,39 @@ export function parseHabitRule(raw) {
 export function parseHabitDays(rawDays, maxDay = 31) {
   const done = new Set();
   const skip = new Set();
+  const details = new Map();
   const cap = Math.max(1, Math.min(31, Number(maxDay) || 31));
   const s = String(rawDays || '').trim();
-  if (!s) return { done, skip };
+  if (!s) return { done, skip, details };
 
+  let lastDetailDay = null;
   for (const part of s.split(',')) {
     let tok = part.trim();
     if (!tok) continue;
+
+    // Attach bare comma-separated subtype tokens (e.g. "1:R,Y" -> "1:R", "Y") to previous detail day
+    if (/^[RSYH]+$/i.test(tok) && lastDetailDay !== null) {
+      const existing = details.get(lastDetailDay) || [];
+      const merged = normalizeWorkoutCodes([...existing, ...parseWorkoutCodes(tok)]);
+      if (merged.length > 0) details.set(lastDetailDay, merged);
+      continue;
+    }
+
     let isSkip = false;
     if (tok.startsWith('~')) {
       isSkip = true;
       tok = tok.slice(1).trim();
+    }
+    const detailMatch = tok.match(/^(\d{1,2})\s*:\s*([RSYH+/\s|]+)$/i);
+    if (detailMatch && !isSkip) {
+      const d = Number(detailMatch[1]);
+      if (d < 1 || d > cap) { lastDetailDay = null; continue; }
+      skip.delete(d);
+      done.add(d);
+      const codes = parseWorkoutCodes(detailMatch[2]);
+      if (codes.length > 0) details.set(d, codes);
+      lastDetailDay = d;
+      continue;
     }
     const rangeMatch = tok.match(/^(\d{1,2})\s*[-~]\s*(\d{1,2})$/);
     if (rangeMatch) {
@@ -162,20 +189,24 @@ export function parseHabitDays(rawDays, maxDay = 31) {
       if (a > b) [a, b] = [b, a];
       for (let d = a; d <= b; d++) {
         if (d < 1 || d > cap) continue;
-        if (isSkip) { done.delete(d); skip.add(d); }
+        if (isSkip) { done.delete(d); details.delete(d); skip.add(d); }
         else { skip.delete(d); done.add(d); }
       }
+      lastDetailDay = null;
       continue;
     }
     const numMatch = tok.match(/^(\d{1,2})$/);
     if (numMatch) {
       const d = Number(numMatch[1]);
-      if (d < 1 || d > cap) continue;
-      if (isSkip) { done.delete(d); skip.add(d); }
+      if (d < 1 || d > cap) { lastDetailDay = null; continue; }
+      if (isSkip) { done.delete(d); details.delete(d); skip.add(d); }
       else { skip.delete(d); done.add(d); }
+      lastDetailDay = null;
+      continue;
     }
+    lastDetailDay = null;
   }
-  return { done, skip };
+  return { done, skip, details };
 }
 
 export function cloneHabitDefs(list) {
@@ -187,7 +218,8 @@ export function cloneHabitDefs(list) {
     weeklyTarget: h.rule === 'weekly' ? (Number(h.weeklyTarget) || 3) : null,
     auto: h.auto || null,
     done: new Set(),
-    skip: new Set()
+    skip: new Set(),
+    details: new Map()
   }));
 }
 
@@ -216,7 +248,7 @@ export function parseHabitLine(line, maxDay = 31, idx = 0) {
     }
   }
 
-  const { done, skip } = parseHabitDays(daysStr, maxDay);
+  const { done, skip, details } = parseHabitDays(daysStr, maxDay);
   return {
     id: `h-${idx}`,
     emoji: sanitizeField(emoji) || '•',
@@ -225,7 +257,8 @@ export function parseHabitLine(line, maxDay = 31, idx = 0) {
     weeklyTarget,
     auto,
     done,
-    skip
+    skip,
+    details
   };
 }
 
@@ -241,8 +274,13 @@ export function formatHabitLine(habit) {
 
   const dayTokens = [];
   for (let d = 1; d <= 31; d++) {
-    if (habit?.done?.has(d)) dayTokens.push(String(d));
-    else if (habit?.skip?.has(d)) dayTokens.push(`~${d}`);
+    if (habit?.done?.has(d)) {
+      const codes = habit?.details?.get?.(d);
+      const codeStr = codes && codes.length ? formatWorkoutCodes(codes) : '';
+      dayTokens.push(codeStr ? `${d}:${codeStr}` : String(d));
+    } else if (habit?.skip?.has(d)) {
+      dayTokens.push(`~${d}`);
+    }
   }
 
   const segs = [titlePart, ruleLabel];
@@ -315,9 +353,9 @@ export function upsertHabitsInMonthly(content, habits) {
 export function carryHabitsForNewMonth(prevMonthlyContent) {
   const carried = prevMonthlyContent ? parseHabitsFromMonthly(prevMonthlyContent) : [];
   if (carried.length > 0) {
-    return carried.map((h) => formatHabitLine({ ...h, done: new Set(), skip: new Set() }));
+    return carried.map((h) => formatHabitLine({ ...h, done: new Set(), skip: new Set(), details: new Map() }));
   }
-  return DEFAULT_HABITS.map((h) => formatHabitLine({ ...h, done: new Set(), skip: new Set() }));
+  return DEFAULT_HABITS.map((h) => formatHabitLine({ ...h, done: new Set(), skip: new Set(), details: new Map() }));
 }
 
 // Extract planned event days from "## 이달의 일정" (e.g. "(1/21~1/28)" or "(1/15)")
@@ -516,8 +554,10 @@ export function renderDailyHabitStripHtml({
   autoStatusMap,
   toastMsg,
   toastTone,
+  workoutColors = null,
   readonly = false
 }) {
+  const wColors = normalizeWorkoutColors(workoutColors);
   const ym = targetDateStr.slice(0, 7);
   const monthNum = Number(targetDateStr.slice(5, 7));
   const day = Number(targetDateStr.slice(8, 10));
@@ -580,6 +620,60 @@ export function renderDailyHabitStripHtml({
     const title = readonly
       ? aria
       : `${aria}\n탭: 완료 토글 · 길게 누르기/우클릭: 면제(~)`;
+
+    const isWorkout = isWorkoutHabit(h);
+    const wCodes = isWorkout ? normalizeWorkoutCodes(h.details?.get?.(day) || []) : [];
+
+    if (isWorkout) {
+      const wCount = wCodes.length;
+      let wCircleStyle = '';
+      let wGlyphHtml = '';
+      let wLblText = lblText;
+      let wLblStyle = '';
+
+      if (wCount === 1) {
+        const c = wCodes[0];
+        const col = wColors[c];
+        wCircleStyle = `background:${hexToRgba(col, 0.14)};box-shadow:inset 0 0 0 1.5px ${col};`;
+        wGlyphHtml = renderWorkoutSvg(c, col, 17);
+        wLblText = WORKOUT_MAP[c].name;
+        wLblStyle = `color:${escapeAttr(col)};font-weight:700;`;
+      } else if (wCount >= 2) {
+        const c0 = wColors[wCodes[0]];
+        const c1 = wColors[wCodes[1]];
+        wCircleStyle = `background:linear-gradient(135deg, ${hexToRgba(c0, 0.14)}, ${hexToRgba(c1, 0.14)});box-shadow:inset 0 0 0 1.5px ${hexToRgba(c0, 0.72)};`;
+        const iconSize = wCount === 2 ? 14 : 11;
+        wGlyphHtml = wCodes.map((c) => renderWorkoutSvg(c, wColors[c], iconSize)).join('');
+        wLblText = `${shortName} · ${wCount}`;
+      } else {
+        wGlyphHtml = `<span class="e-glyph">${escapeHtml(h.emoji)}</span>`;
+      }
+
+      const wNames = wCodes.map((c) => WORKOUT_MAP[c].name).join(', ');
+      const wAria = `${h.emoji} ${h.name} (${ruleLbl}) — ${wNames ? `완료: ${wNames}` : stateTxt}`;
+      const wTitle = readonly ? wAria : `${wAria}\n탭: 운동 종목 선택 · 길게 누르기/우클릭: 면제(~)`;
+      const wPillCls = [
+        'e-pill', st, 'workout-pill',
+        wCount > 0 ? 'has-workout' : '',
+        wCount >= 2 ? 'multi' : '',
+        wCount >= 3 ? 'multi-grid' : '',
+        hasSub ? 'has-sub' : ''
+      ].filter(Boolean).join(' ');
+      const caretHtml = !readonly ? `<span class="w-pill-caret" aria-hidden="true">▾</span>` : '';
+
+      return (
+        `<button type="button" class="${wPillCls}" data-habit-pill="1" data-workout-pill="1" data-habit-idx="${idx}" ` +
+          `data-habit-ym="${escapeAttr(ym)}" data-habit-day="${day}" ${readonly ? 'disabled' : ''} ` +
+          `aria-label="${escapeAttr(wAria)}" aria-haspopup="dialog" aria-pressed="${st === 'done' ? 'true' : 'false'}" ` +
+          `title="${escapeAttr(wTitle)}">` +
+          `<span class="e-circle" style="${wCircleStyle}" aria-hidden="true">` +
+            wGlyphHtml +
+            (st === 'skip' || st === 'rest' ? badgeHtml : caretHtml) +
+          `</span>` +
+          `<span class="${lblCls}" style="${wLblStyle}" aria-hidden="true">${escapeHtml(wLblText)}</span>` +
+        `</button>`
+      );
+    }
 
     const pillCls = ['e-pill', st, hasSub ? 'has-sub' : '', isAutoPending ? 'auto-ready' : ''].filter(Boolean).join(' ');
     return (
@@ -645,8 +739,10 @@ export function renderMonthlyHabitsDesktopHtml({
   ym,
   todayStrVal,
   scheduledMap,
+  workoutColors = null,
   readonly = false
 }) {
+  const wColors = normalizeWorkoutColors(workoutColors);
   const monthNum = Number(ym.slice(5, 7));
   const totalDays = daysInMonth(ym);
   const curYm = todayStrVal.slice(0, 7);
@@ -679,20 +775,29 @@ export function renderMonthlyHabitsDesktopHtml({
     const autoSub = h.auto === 'qt' ? ' · QT 자동' : (h.auto === 'pm' ? ' · 회고 자동' : '');
     const cells = [];
 
+    const isWorkout = isWorkoutHabit(h);
     for (let d = 1; d <= totalDays; d++) {
       const dowIdx = getDow(ym, d);
       const st = getHabitCellState(h, ym, d);
       const isFuture = refDay > 0 ? d > refDay : ym > curYm;
       const tdCls = [dowIdx === 0 ? 'is-sun' : '', d === todayDay ? 'is-today' : ''].filter(Boolean).join(' ');
+      const wCodes = isWorkout ? normalizeWorkoutCodes(h.details?.get?.(d) || []) : [];
       let inner = '';
       if (st === 'rest') inner = `<span class="h-dot rest" title="자동 휴무">휴</span>`;
-      else if (st === 'done') inner = `<span class="h-dot done"></span>`;
+      else if (st === 'done' && wCodes.length > 0) {
+        const bg = getWorkoutMarkerBackground(wCodes, wColors);
+        inner = `<span class="h-dot done workout-dot" style="background:${escapeAttr(bg)};border-color:transparent"></span>`;
+      } else if (st === 'done') inner = `<span class="h-dot done"></span>`;
       else if (st === 'skip') inner = `<span class="h-dot skip">~</span>`;
       else inner = `<span class="h-dot${isFuture ? ' future' : ''}"></span>`;
+      const wNames = wCodes.length > 0 ? ` · ${wCodes.map((c) => WORKOUT_MAP[c].name).join(', ')}` : '';
+      const cellTitle = isWorkout
+        ? `${h.emoji} ${h.name} ${monthNum}/${d} (${DOW_LABELS[dowIdx]})${wNames} · 클릭: 종목 선택 · 우클릭: 면제(~)`
+        : `${h.emoji} ${h.name} ${monthNum}/${d} (${DOW_LABELS[dowIdx]}) · 클릭: 완료→면제→해제`;
       cells.push(
         `<td class="${tdCls}">` +
-          `<button type="button" class="h-dot-btn" data-habit-cell="1" data-habit-idx="${idx}" data-habit-day="${d}" ${readonly ? 'disabled' : ''} ` +
-            `title="${escapeAttr(`${h.emoji} ${h.name} ${monthNum}/${d} (${DOW_LABELS[dowIdx]}) · 클릭: 완료→면제→해제`)}">${inner}</button>` +
+          `<button type="button" class="h-dot-btn" data-habit-cell="1"${isWorkout ? ' data-workout-cell="1"' : ''} data-habit-idx="${idx}" data-habit-day="${d}" ${readonly ? 'disabled' : ''} ` +
+            `title="${escapeAttr(cellTitle)}">${inner}</button>` +
         `</td>`
       );
     }
@@ -749,8 +854,10 @@ export function renderMonthlyHabitsMobileHtml({
   ym,
   todayStrVal,
   weekIdx,
+  workoutColors = null,
   readonly = false
 }) {
+  const wColors = normalizeWorkoutColors(workoutColors);
   const monthNum = Number(ym.slice(5, 7));
   const totalDays = daysInMonth(ym);
   const curYm = todayStrVal.slice(0, 7);
@@ -763,6 +870,7 @@ export function renderMonthlyHabitsMobileHtml({
   const cards = habits.map((h, idx) => {
     const stats = computeHabitStats(h, ym, refDay, wk);
     const ruleLbl = formatRuleLabel(h.rule, h.weeklyTarget);
+    const isWorkout = isWorkoutHabit(h);
 
     const dayBtns = wk.days.map((d, di) => {
       const dowLbl = DOW_LABELS[di];
@@ -773,12 +881,29 @@ export function renderMonthlyHabitsMobileHtml({
       const st = getHabitCellState(h, ym, d);
       const isFuture = refDay > 0 ? d > refDay : ym > curYm;
       const cls = [st, d === todayDay ? 'today' : '', isFuture && st === 'empty' ? 'future' : ''].filter(Boolean).join(' ');
-      const txt = st === 'done' ? '✓' : (st === 'skip' ? '~' : (st === 'rest' ? '휴' : String(d)));
+      const wCodes = isWorkout ? normalizeWorkoutCodes(h.details?.get?.(d) || []) : [];
+      let btnStyle = '';
+      let innerHtml = '';
+      if (st === 'done' && wCodes.length === 1) {
+        const col = wColors[wCodes[0]];
+        btnStyle = ` style="background:${hexToRgba(col, 0.16)};border-color:${escapeAttr(col)};color:${escapeAttr(col)}"`;
+        innerHtml = renderWorkoutSvg(wCodes[0], col, 16);
+      } else if (st === 'done' && wCodes.length >= 2) {
+        const bg = getWorkoutMarkerBackground(wCodes, wColors);
+        btnStyle = ` style="background:${escapeAttr(bg)};border-color:transparent;color:#fff"`;
+        innerHtml = `${wCodes.length}`;
+      } else {
+        innerHtml = st === 'done' ? '✓' : (st === 'skip' ? '~' : (st === 'rest' ? '휴' : String(d)));
+      }
+      const wNames = wCodes.length > 0 ? ` · ${wCodes.map((c) => WORKOUT_MAP[c].name).join(', ')}` : '';
+      const cellTitle = isWorkout
+        ? `${h.emoji} ${h.name} ${monthNum}/${d}${wNames} · 탭: 종목 선택`
+        : `${h.emoji} ${h.name} ${monthNum}/${d} · 탭: 완료 → ~ 면제 → 해제`;
       return (
         `<div class="m-day-col">` +
           `<span class="m-dow${isSun ? ' sun' : ''}${d === todayDay ? ' today' : ''}">${dowLbl}</span>` +
-          `<button type="button" class="m-day-btn ${cls}" data-habit-cell="1" data-habit-idx="${idx}" data-habit-day="${d}" ${readonly ? 'disabled' : ''} ` +
-            `title="${escapeAttr(`${h.emoji} ${h.name} ${monthNum}/${d} · 탭: 완료 → ~ 면제 → 해제`)}">${txt}</button>` +
+          `<button type="button" class="m-day-btn ${cls}" data-habit-cell="1"${isWorkout ? ' data-workout-cell="1"' : ''} data-habit-idx="${idx}" data-habit-day="${d}"${btnStyle} ${readonly ? 'disabled' : ''} ` +
+            `title="${escapeAttr(cellTitle)}">${innerHtml}</button>` +
         `</div>`
       );
     }).join('');
@@ -788,7 +913,11 @@ export function renderMonthlyHabitsMobileHtml({
       const st = getHabitCellState(h, ym, d);
       const isFuture = refDay > 0 ? d > refDay : ym > curYm;
       const cls = [st !== 'empty' ? st : '', isFuture && st === 'empty' ? 'future' : '', d === todayDay ? 'today' : ''].filter(Boolean).join(' ');
-      heatCells.push(`<span class="m-cell ${cls}" title="${monthNum}/${d}"></span>`);
+      const wCodes = isWorkout ? normalizeWorkoutCodes(h.details?.get?.(d) || []) : [];
+      const hStyle = (st === 'done' && wCodes.length > 0)
+        ? ` style="background:${escapeAttr(getWorkoutMarkerBackground(wCodes, wColors))}"`
+        : '';
+      heatCells.push(`<span class="m-cell ${cls}"${hStyle} title="${monthNum}/${d}"></span>`);
     }
 
     return (
@@ -827,3 +956,21 @@ export function renderMonthlyHabitsMobileHtml({
     `</div>`
   );
 }
+
+export function renderHabitMonthlyToolbarHtml({ ym, mode = 'table', hasWorkout = false }) {
+  const year = String(ym || '').slice(0, 4);
+  const toggleHtml = hasWorkout
+    ? `<div class="h-view-seg" role="group" aria-label="습관 보기 전환">` +
+        `<button type="button" class="h-view-btn${mode === 'table' ? ' active' : ''}" data-habit-view-mode="table">표</button>` +
+        `<button type="button" class="h-view-btn${mode === 'calendar' ? ' active' : ''}" data-habit-view-mode="calendar">달력</button>` +
+      `</div>`
+    : '';
+  return (
+    `<div class="h-monthly-actions">` +
+      toggleHtml +
+      `<button type="button" class="h-annual-link-btn" data-open-annual="${escapeAttr(year)}" title="${escapeAttr(year)}년 연간 운동 보기">연간 →</button>` +
+    `</div>`
+  );
+}
+
+export { renderWorkoutCalendarHtml };

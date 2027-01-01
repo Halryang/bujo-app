@@ -15,9 +15,13 @@ import {
 import { isSingleHttpUrl, resolveSmartLink } from './media.js';
 import {
   buildMonthWeeks, extractScheduledEventDays, getWeekIndexForDay,
-  parseHabitsFromMonthly, renderMonthlyHabitsDesktopHtml,
-  renderMonthlyHabitsMobileHtml
+  parseHabitsFromMonthly, renderHabitMonthlyToolbarHtml,
+  renderMonthlyHabitsDesktopHtml, renderMonthlyHabitsMobileHtml,
+  renderWorkoutCalendarHtml
 } from './habits.js';
+import {
+  getWorkoutCounts, isWorkoutHabit, normalizeWorkoutCodes, renderAnnualWorkoutHtml
+} from './workout.js';
 import {
   bindDoubleTap, clampPopover, closeMobileDrawer, isNarrowViewport,
   openConfirmDialog, openLightbox, openPromptDialog, showToast
@@ -35,6 +39,7 @@ export function createViewsController({
   appendEntryToFile,
   openFile,
   openContextsView,
+  openAnnualView,
   openMigrateModal,
   rebuildVaultAndNav,
   triggerManualSync,
@@ -119,7 +124,10 @@ export function createViewsController({
     document.getElementById('navQt').innerHTML = qtHtml;
 
     const coreList = [...vault.monthly, ...vault.core];
-    document.getElementById('navCore').innerHTML = coreList.map((c) => makeNavBtn(c, c.name === 'index' ? '목차' : '')).join('');
+    const annualActive = st.viewMode === 'annual' ? ' active' : '';
+    const curYear = (today || '2027-01-01').slice(0, 4);
+    const annualBtn = `<button type="button" class="nav-item${annualActive}" data-open-annual-nav="${curYear}"><span class="nav-label">연간 운동</span><span class="nav-badge">${curYear}</span></button>`;
+    document.getElementById('navCore').innerHTML = coreList.map((c) => makeNavBtn(c, c.name === 'index' ? '목차' : '')).join('') + annualBtn;
 
     document.getElementById('navCollections').innerHTML =
       vault.collections.map((c) => makeNavBtn(c, '')).join('') ||
@@ -138,6 +146,8 @@ export function createViewsController({
       if (openBtn) { closeMobileDrawer(); openFile(openBtn.dataset.open); return; }
       const ctxBtn = e.target.closest('[data-open-ctx]');
       if (ctxBtn) { closeMobileDrawer(); openContextsView(ctxBtn.dataset.openCtx); return; }
+      const annBtn = e.target.closest('[data-open-annual-nav]');
+      if (annBtn) { closeMobileDrawer(); openAnnualView?.(Number(annBtn.dataset.openAnnualNav)); return; }
       if (e.target.id === 'btnToggleAllDaily') { setState({ showAllDaily: !getState().showAllDaily }); renderNav(); return; }
       if (e.target.id === 'btnToggleAllQt') { setState({ showAllQt: !getState().showAllQt }); renderNav(); return; }
     });
@@ -245,6 +255,108 @@ export function createViewsController({
   function bindAlertBanners(canvas) {
     canvas.querySelector('#btnBannerRetrySync')?.addEventListener('click', () => triggerManualSync());
     canvas.querySelector('#btnBannerFlushOutbox')?.addEventListener('click', () => triggerManualSync());
+  }
+
+  // ============================================================
+  // Render: Annual Workout View
+  // ============================================================
+  function renderAnnualWorkoutCanvas() {
+    const canvas = document.getElementById('canvas');
+    if (!canvas) return;
+    const st = getState();
+    const year = Number(st.annualYear) || Number((storage.lastTreeInfo?.today || todayStr()).slice(0, 4));
+    const availableMonths = [];
+    const workoutsByDate = new Map();
+
+    for (let m = 1; m <= 12; m++) {
+      const ym = `${year}-${String(m).padStart(2, '0')}`;
+      const relPath = `bujo/${ym}.md`;
+      const content = storage.filesMap.get(relPath);
+      if (!content) continue;
+      availableMonths.push(ym);
+      const habits = parseHabitsFromMonthly(content, ym);
+      const wHabit = habits.find((h) => isWorkoutHabit(h));
+      if (!wHabit) continue;
+      const maxDay = new Date(year, m, 0).getDate();
+      for (let d = 1; d <= maxDay; d++) {
+        const codes = normalizeWorkoutCodes(wHabit.details?.get?.(d) || []);
+        const done = wHabit.done.has(d);
+        const skip = wHabit.skip.has(d);
+        if (codes.length > 0 || done || skip) {
+          const key = `${ym}-${String(d).padStart(2, '0')}`;
+          workoutsByDate.set(key, { codes, done, skip });
+        }
+      }
+    }
+
+    const { counts, activeDays } = getWorkoutCounts(workoutsByDate);
+    const statChars = document.getElementById('statChars');
+    const statTasks = document.getElementById('statTasks');
+    if (statChars) statChars.textContent = `${year}년 운동 ${activeDays}일`;
+    if (statTasks) statTasks.textContent = `런닝 ${counts.R} · 수영 ${counts.S} · 요가 ${counts.Y} · 등산 ${counts.H}`;
+
+    const selectedDate = st.annualSelectedDate && st.annualSelectedDate.startsWith(`${year}-`)
+      ? st.annualSelectedDate
+      : '';
+
+    const html = renderAnnualWorkoutHtml({
+      year,
+      workoutsByDate,
+      availableMonths,
+      colors: habitsUi.getWorkoutColors(),
+      selectedDate,
+      filterCode: st.annualFilterCode || null,
+      readonly: false
+    });
+
+    canvas.innerHTML = buildAlertBannersHtml() + `<div class="annual-canvas-inner">${html}</div>`;
+    bindAlertBanners(canvas);
+
+    canvas.querySelectorAll('[data-w-yr-shift]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const delta = Number(btn.dataset.wYrShift) || 0;
+        openAnnualView?.(year + delta);
+      });
+    });
+
+    canvas.querySelectorAll('[data-w-yr-filter]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const code = btn.dataset.wYrFilter;
+        setState({ annualFilterCode: st.annualFilterCode === code ? null : code });
+        renderAnnualWorkoutCanvas();
+      });
+    });
+
+    canvas.querySelectorAll('[data-w-yr-day]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        setState({ annualSelectedDate: btn.dataset.wYrDay });
+        renderAnnualWorkoutCanvas();
+      });
+    });
+
+    canvas.querySelectorAll('[data-w-yr-edit]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const key = btn.dataset.wYrEdit;
+        const ym = key.slice(0, 7);
+        const day = Number(key.slice(8, 10));
+        habitsUi.openWorkoutPicker({ ym, day });
+      });
+    });
+
+    canvas.querySelectorAll('[data-w-yr-open-ym]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const ym = btn.dataset.wYrOpenYm;
+        const rel = `bujo/${ym}.md`;
+        if (storage.filesMap.has(rel)) {
+          habitsUi.requestScrollToHabits();
+          openFile(rel);
+        }
+      });
+    });
+
+    canvas.querySelector('#btnAnnualColorCfg')?.addEventListener('click', () => {
+      habitsUi.openWorkoutPicker({ colorOnly: true });
+    });
   }
 
   // ============================================================
@@ -474,6 +586,7 @@ export function createViewsController({
   function renderCanvas() {
     const st = getState();
     if (st.viewMode === 'contexts') { renderContextsCanvas(); return; }
+    if (st.viewMode === 'annual') { renderAnnualWorkoutCanvas(); return; }
     const canvas = document.getElementById('canvas');
     updateStats();
 
@@ -691,10 +804,20 @@ export function createViewsController({
         if (isDoneSection) skipQuickAddForPrevH2 = true;
         const curSecId = ++h2Seq;
         lastH2SecId = curSecId;
-        const h2AddBtn = (!st.currentReadonly && !isDoneSection && !isHabitSection)
-          ? `<button type="button" class="h2-add-btn" data-open-add-sec="${curSecId}" title="이 섹션에 항목 추가">＋ 추가</button>`
-          : '';
-        html += wrapBlk(`<div class="h2-row"><h2 class="h2"><span class="hash">##</span>${renderInline(line.slice(3), inlineOpts)}</h2>${h2AddBtn}</div>`);
+        let h2RightHtml = '';
+        if (isHabitSection && monthlyMatch) {
+          const ymForHdr = monthlyMatch[1];
+          const hdrHabits = parseHabitsFromMonthly(st.currentContent, ymForHdr);
+          const hasWorkout = hdrHabits.some((h) => isWorkoutHabit(h));
+          h2RightHtml = renderHabitMonthlyToolbarHtml({
+            ym: ymForHdr,
+            mode: habitsUi.getMonthlyViewMode(),
+            hasWorkout
+          });
+        } else if (!st.currentReadonly && !isDoneSection && !isHabitSection) {
+          h2RightHtml = `<button type="button" class="h2-add-btn" data-open-add-sec="${curSecId}" title="이 섹션에 항목 추가">＋ 추가</button>`;
+        }
+        html += wrapBlk(`<div class="h2-row"><h2 class="h2"><span class="hash">##</span>${renderInline(line.slice(3), inlineOpts)}</h2>${h2RightHtml}</div>`);
         i++;
 
         if (monthlyMatch && /^이달의\s*습관$/.test(h2Title)) {
@@ -705,7 +828,18 @@ export function createViewsController({
           while (secEnd < lines.length && !/^#{1,2}\s+/.test(lines[secEnd])) secEnd++;
           const habits = parseHabitsFromMonthly(st.currentContent, ym);
           if (habits.length > 0) {
-            if (isNarrowViewport()) {
+            const wIdx = habits.findIndex((h) => isWorkoutHabit(h));
+            if (habitsUi.getMonthlyViewMode() === 'calendar' && wIdx >= 0) {
+              html += `<div id="habitSection">` + renderWorkoutCalendarHtml({
+                ym,
+                habit: habits[wIdx],
+                habitIndex: wIdx,
+                colors: habitsUi.getWorkoutColors(),
+                todayStrVal: today,
+                filterCode: habitsUi.getCalendarFilter(),
+                readonly: st.currentReadonly
+              }) + `</div>`;
+            } else if (isNarrowViewport()) {
               const weeks = buildMonthWeeks(ym);
               const curYm = today.slice(0, 7);
               const defDay = ym === curYm ? Number(today.slice(8, 10)) : 1;
@@ -713,12 +847,14 @@ export function createViewsController({
                 ? habitsUi.getMobileWeekIdx(ym)
                 : getWeekIndexForDay(weeks, defDay);
               html += renderMonthlyHabitsMobileHtml({
-                habits, ym, todayStrVal: today, weekIdx: savedIdx, readonly: st.currentReadonly
+                habits, ym, todayStrVal: today, weekIdx: savedIdx,
+                workoutColors: habitsUi.getWorkoutColors(), readonly: st.currentReadonly
               });
             } else {
               const scheduledMap = extractScheduledEventDays(st.currentContent, Number(ym.slice(5, 7)));
               html += renderMonthlyHabitsDesktopHtml({
-                habits, ym, todayStrVal: today, scheduledMap, readonly: st.currentReadonly
+                habits, ym, todayStrVal: today, scheduledMap,
+                workoutColors: habitsUi.getWorkoutColors(), readonly: st.currentReadonly
               });
             }
           } else {

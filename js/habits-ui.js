@@ -9,8 +9,13 @@ import {
   upsertHabitsInMonthly
 } from './habits.js';
 import { isNarrowViewport, openConfirmDialog, showToast } from './ui-helpers.js';
+import {
+  WORKOUT_MAP, WORKOUT_SWATCH_PALETTE, WORKOUT_TYPES,
+  formatWorkoutDateKo, hexToRgba, isWorkoutHabit, loadWorkoutColors,
+  normalizeWorkoutCodes, renderWorkoutSvg, resetWorkoutColors, saveWorkoutColors
+} from './workout.js';
 
-export function createHabitsUiController({ storage, withFileLock, persistFile, getState, renderCanvas, openFile }) {
+export function createHabitsUiController({ storage, withFileLock, persistFile, getState, renderCanvas, openFile, onOpenAnnual }) {
   let habitDailyOffset = 0; // 0 = viewed daily date, -1 = previous day
   let habitSkipMode = false;
   const habitMobileWeekByMonth = new Map(); // ym -> weekIdx
@@ -20,6 +25,10 @@ export function createHabitsUiController({ storage, withFileLock, persistFile, g
   let habitToastMsg = '';
   let habitToastTone = 'green';
   let habitToastTimer = null;
+  let habitMonthlyViewMode = 'table'; // 'table' | 'calendar'
+  let habitCalendarFilter = null; // 'R' | 'S' | 'Y' | 'H' | null
+  let workoutColors = loadWorkoutColors();
+  let workoutPickerCtx = null; // { ym, day, habitIdx, showColors, colorOnly, selectedCodes, skipSelected, hadGenericDone, cleared, onSaved }
 
   function findLatestMonthlyContent(excludeYm = '') {
     const candidates = [];
@@ -94,6 +103,7 @@ export function createHabitsUiController({ storage, withFileLock, persistFile, g
       autoStatusMap,
       toastMsg: habitToastMsg,
       toastTone: habitToastTone,
+      workoutColors,
       readonly: st.currentReadonly
     });
   }
@@ -125,8 +135,10 @@ export function createHabitsUiController({ storage, withFileLock, persistFile, g
         skipHabitAutoHook: true
       });
       const latestSt = getState();
-      if (res && res.ok && !latestSt.rawMode && latestSt.viewMode === 'file') {
-        if (latestSt.currentPath === monthlyPath || /^bujo\/daily\/\d{4}-\d{2}-\d{2}\.md$/i.test(latestSt.currentPath)) {
+      if (res && res.ok && !latestSt.rawMode) {
+        if (latestSt.viewMode === 'annual') {
+          renderCanvas();
+        } else if (latestSt.viewMode === 'file' && (latestSt.currentPath === monthlyPath || /^bujo\/daily\/\d{4}-\d{2}-\d{2}\.md$/i.test(latestSt.currentPath))) {
           renderCanvas();
         }
       }
@@ -200,6 +212,7 @@ export function createHabitsUiController({ storage, withFileLock, persistFile, g
               feedback = { msg: `${h.emoji} ${h.name} · ${mNum}/${day} 면제 해제`, tone: 'green' };
             } else {
               h.done.delete(day);
+              if (h.details) h.details.delete(day);
               h.skip.add(day);
               if (h.auto) dismissedAutoHabits.add(`${h.auto}:${dStr}`);
               feedback = { msg: `${h.emoji} ${h.name} · ${mNum}/${day} 면제(스트릭 보호)`, tone: 'amber' };
@@ -207,6 +220,7 @@ export function createHabitsUiController({ storage, withFileLock, persistFile, g
           } else {
             if (h.done.has(day)) {
               h.done.delete(day);
+              if (h.details) h.details.delete(day);
               if (h.auto) dismissedAutoHabits.add(`${h.auto}:${dStr}`);
               feedback = { msg: `${h.emoji} ${h.name} · ${mNum}/${day} 완료 해제`, tone: 'green' };
             } else {
@@ -252,6 +266,10 @@ export function createHabitsUiController({ storage, withFileLock, persistFile, g
             return;
           }
           if (btn.disabled) return;
+          if (!habitSkipMode && btn.dataset.workoutPill === '1') {
+            openWorkoutPicker({ ym: targetYm, day, habitIdx: idx });
+            return;
+          }
           void toggleDayState(idx, targetYm, day, habitSkipMode ? 'skip' : 'done');
         });
         btn.addEventListener('contextmenu', (e) => {
@@ -319,6 +337,48 @@ export function createHabitsUiController({ storage, withFileLock, persistFile, g
       });
     }
 
+    canvas.querySelectorAll('[data-habit-view-mode]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        habitMonthlyViewMode = btn.dataset.habitViewMode === 'calendar' ? 'calendar' : 'table';
+        renderCanvas();
+      });
+    });
+
+    canvas.querySelectorAll('[data-open-annual]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const yr = Number(btn.dataset.openAnnual) || new Date().getFullYear();
+        if (typeof onOpenAnnual === 'function') onOpenAnnual(yr);
+      });
+    });
+
+    canvas.querySelectorAll('[data-w-cal-filter]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const code = btn.dataset.wCalFilter;
+        habitCalendarFilter = habitCalendarFilter === code ? null : code;
+        renderCanvas();
+      });
+    });
+
+    canvas.querySelectorAll('[data-w-cal-day]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (btn.disabled) return;
+        openWorkoutPicker({
+          ym: btn.dataset.wCalYm,
+          day: Number(btn.dataset.wCalDay),
+          habitIdx: Number(btn.dataset.wCalIdx)
+        });
+      });
+    });
+
+    canvas.querySelector('#btnCalColorCfg')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openWorkoutPicker({ ym: '', day: 1, colorOnly: true });
+    });
+
     const section = canvas.querySelector('#habitSection');
     if (!section) return;
     const monthlyMatch = st.currentPath.match(/^bujo\/(\d{4}-\d{2})\.md$/i);
@@ -328,6 +388,7 @@ export function createHabitsUiController({ storage, withFileLock, persistFile, g
     section.querySelectorAll('[data-habit-cell="1"]').forEach((btn) => {
       const idx = Number(btn.dataset.habitIdx);
       const day = Number(btn.dataset.habitDay);
+      const isWorkoutCell = btn.dataset.workoutCell === '1';
       const dStr = `${ym}-${String(day).padStart(2, '0')}`;
       const cycleOne = () => mutateMonthlyHabits(ym, (habits) => {
         const h = habits[idx];
@@ -339,6 +400,7 @@ export function createHabitsUiController({ storage, withFileLock, persistFile, g
           if (h.auto) dismissedAutoHabits.delete(`${h.auto}:${dStr}`);
         } else if (cellSt === 'done') {
           h.done.delete(day);
+          if (h.details) h.details.delete(day);
           h.skip.add(day);
           if (h.auto) dismissedAutoHabits.add(`${h.auto}:${dStr}`);
         } else {
@@ -356,6 +418,7 @@ export function createHabitsUiController({ storage, withFileLock, persistFile, g
           h.skip.delete(day);
         } else {
           h.done.delete(day);
+          if (h.details) h.details.delete(day);
           h.skip.add(day);
           if (h.auto) dismissedAutoHabits.add(`${h.auto}:${dStr}`);
         }
@@ -364,7 +427,12 @@ export function createHabitsUiController({ storage, withFileLock, persistFile, g
 
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
-        if (!btn.disabled) void cycleOne();
+        if (btn.disabled) return;
+        if (isWorkoutCell) {
+          openWorkoutPicker({ ym, day, habitIdx: idx });
+          return;
+        }
+        void cycleOne();
       });
       btn.addEventListener('contextmenu', (e) => {
         e.preventDefault();
@@ -473,7 +541,7 @@ export function createHabitsUiController({ storage, withFileLock, persistFile, g
         if (index !== null && habits[index]) {
           habits[index] = { ...habits[index], emoji, name, rule, weeklyTarget, auto };
         } else {
-          habits.push({ id: `h-${Date.now()}`, emoji, name, rule, weeklyTarget, auto, done: new Set(), skip: new Set() });
+          habits.push({ id: `h-${Date.now()}`, emoji, name, rule, weeklyTarget, auto, done: new Set(), skip: new Set(), details: new Map() });
         }
         return habits;
       }, `bujo: save habit ${name} (${ym})`);
@@ -509,6 +577,308 @@ export function createHabitsUiController({ storage, withFileLock, persistFile, g
     });
   }
 
+  function ensureWorkoutPickerEl() {
+    let el = document.getElementById('workoutPickerModal');
+    if (el) return el;
+    el = document.createElement('div');
+    el.id = 'workoutPickerModal';
+    el.className = 'w-picker-backdrop';
+    el.setAttribute('role', 'dialog');
+    el.setAttribute('aria-modal', 'true');
+    el.setAttribute('aria-labelledby', 'wPickerTitle');
+    el.innerHTML =
+      '<div class="w-picker-card">' +
+        '<div class="w-picker-head">' +
+          '<h3 class="w-picker-title" id="wPickerTitle">운동 선택</h3>' +
+          '<button type="button" class="w-picker-close" id="btnWPickerClose" aria-label="닫기">×</button>' +
+        '</div>' +
+        '<p class="w-picker-sub" id="wPickerSub">여러 종목을 동시에 선택할 수 있습니다.</p>' +
+        '<div class="w-picker-grid" id="wPickerGrid"></div>' +
+        '<div class="w-picker-colors" id="wPickerColors" style="display:none"></div>' +
+        '<div class="w-picker-foot">' +
+          '<div class="w-picker-foot-left">' +
+            '<button type="button" class="w-btn-ghost" id="btnWPickerSkip" title="면제(~) 처리">~ 면제</button>' +
+            '<button type="button" class="w-btn-ghost" id="btnWPickerClear">초기화</button>' +
+            '<button type="button" class="w-btn-ghost" id="btnWPickerColorsToggle">색상</button>' +
+          '</div>' +
+          '<button type="button" class="w-btn-primary" id="btnWPickerDone">저장</button>' +
+        '</div>' +
+      '</div>';
+    document.body.appendChild(el);
+
+    el.addEventListener('click', (e) => {
+      if (e.target === el) closeWorkoutPicker();
+    });
+    el.querySelector('#btnWPickerClose').addEventListener('click', closeWorkoutPicker);
+    el.querySelector('#btnWPickerDone').addEventListener('click', () => {
+      if (workoutPickerCtx?.colorOnly) { closeWorkoutPicker(); return; }
+      void commitWorkoutPicker();
+    });
+    el.querySelector('#btnWPickerSkip').addEventListener('click', () => {
+      if (!workoutPickerCtx || workoutPickerCtx.colorOnly) return;
+      workoutPickerCtx.skipSelected = !workoutPickerCtx.skipSelected;
+      if (workoutPickerCtx.skipSelected) workoutPickerCtx.selectedCodes = [];
+      workoutPickerCtx.cleared = false;
+      renderWorkoutPickerBody();
+    });
+    el.querySelector('#btnWPickerClear').addEventListener('click', () => {
+      if (!workoutPickerCtx || workoutPickerCtx.colorOnly) return;
+      workoutPickerCtx.selectedCodes = [];
+      workoutPickerCtx.skipSelected = false;
+      workoutPickerCtx.cleared = true;
+      renderWorkoutPickerBody();
+    });
+    el.querySelector('#btnWPickerColorsToggle').addEventListener('click', () => {
+      if (!workoutPickerCtx || workoutPickerCtx.colorOnly) return;
+      workoutPickerCtx.showColors = !workoutPickerCtx.showColors;
+      renderWorkoutPickerBody();
+    });
+    return el;
+  }
+
+  function renderWorkoutPickerGrid(el) {
+    const grid = el.querySelector('#wPickerGrid');
+    if (!grid || !workoutPickerCtx) return;
+    if (workoutPickerCtx.colorOnly) {
+      grid.style.display = 'none';
+      return;
+    }
+    grid.style.display = 'grid';
+    const { selectedCodes } = workoutPickerCtx;
+    grid.innerHTML = WORKOUT_TYPES.map((w) => {
+      const col = workoutColors[w.code];
+      const isSel = selectedCodes.includes(w.code);
+      const cardStyle = isSel
+        ? `border-color:${col};background:${hexToRgba(col, 0.11)};`
+        : '';
+      const iconBg = isSel ? hexToRgba(col, 0.22) : 'var(--bw-card)';
+      return (
+        `<button type="button" class="w-pick-opt${isSel ? ' selected' : ''}" data-w-pick-code="${w.code}" ` +
+          `aria-pressed="${isSel ? 'true' : 'false'}" style="${cardStyle}">` +
+          `<span class="w-pick-check" style="background:${col}">✓</span>` +
+          `<span class="w-pick-ico" style="background:${iconBg}">${renderWorkoutSvg(w.code, col, 20)}</span>` +
+          `<span class="w-pick-name">${w.name}</span>` +
+          `<span class="w-pick-code">${w.code}</span>` +
+        `</button>`
+      );
+    }).join('');
+
+    grid.querySelectorAll('[data-w-pick-code]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (!workoutPickerCtx) return;
+        const code = btn.dataset.wPickCode;
+        const cur = new Set(workoutPickerCtx.selectedCodes);
+        if (cur.has(code)) cur.delete(code);
+        else cur.add(code);
+        workoutPickerCtx.selectedCodes = normalizeWorkoutCodes([...cur]);
+        if (workoutPickerCtx.selectedCodes.length > 0) {
+          workoutPickerCtx.skipSelected = false;
+          workoutPickerCtx.cleared = false;
+        }
+        renderWorkoutPickerBody();
+      });
+    });
+  }
+
+  function renderWorkoutPickerColors(el) {
+    const colorsBox = el.querySelector('#wPickerColors');
+    if (!colorsBox || !workoutPickerCtx) return;
+    if (!workoutPickerCtx.showColors && !workoutPickerCtx.colorOnly) {
+      colorsBox.style.display = 'none';
+      return;
+    }
+    colorsBox.style.display = 'flex';
+    colorsBox.innerHTML = WORKOUT_TYPES.map((w) => {
+      const cur = workoutColors[w.code].toUpperCase();
+      const swatches = WORKOUT_SWATCH_PALETTE.map((hex) => (
+        `<button type="button" class="w-swatch${hex.toUpperCase() === cur ? ' active' : ''}" ` +
+          `style="background:${hex}" data-w-swatch-code="${w.code}" data-w-swatch-hex="${hex}" ` +
+          `aria-label="${w.name} 색상 ${hex}"></button>`
+      )).join('');
+      return (
+        `<div class="w-color-row" data-w-color-row="${w.code}">` +
+          `<span class="w-color-lbl">${renderWorkoutSvg(w.code, cur, 14)}<span>${w.name}</span></span>` +
+          `<div class="w-swatches">${swatches}` +
+            `<input type="color" class="w-color-inp" value="${cur.toLowerCase()}" data-w-color-code="${w.code}" aria-label="${w.name} 직접 색상 선택" />` +
+          `</div>` +
+        `</div>`
+      );
+    }).join('') +
+    `<div class="w-color-foot"><button type="button" class="w-btn-ghost" id="btnWResetColors">기본 색상 복원</button></div>`;
+
+    colorsBox.querySelectorAll('[data-w-swatch-code]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        workoutColors = saveWorkoutColors({ ...workoutColors, [btn.dataset.wSwatchCode]: btn.dataset.wSwatchHex });
+        renderWorkoutPickerBody();
+        renderCanvas();
+      });
+    });
+    colorsBox.querySelectorAll('[data-w-color-code]').forEach((inp) => {
+      // On live input, update preview SVG & cards without destroying the <input type="color"> element
+      inp.addEventListener('input', () => {
+        const code = inp.dataset.wColorCode;
+        workoutColors = saveWorkoutColors({ ...workoutColors, [code]: inp.value });
+        const rowIco = colorsBox.querySelector(`[data-w-color-row="${code}"] .w-svg-ico`);
+        if (rowIco) rowIco.style.color = workoutColors[code];
+        renderWorkoutPickerGrid(el);
+        renderCanvas();
+      });
+      inp.addEventListener('change', () => {
+        renderWorkoutPickerColors(el);
+      });
+    });
+    colorsBox.querySelector('#btnWResetColors')?.addEventListener('click', () => {
+      workoutColors = resetWorkoutColors();
+      renderWorkoutPickerBody();
+      renderCanvas();
+      showToast('운동 기본 색상을 복원했습니다.');
+    });
+  }
+
+  function renderWorkoutPickerBody() {
+    const el = document.getElementById('workoutPickerModal');
+    if (!el || !workoutPickerCtx) return;
+    const { ym, day, showColors, colorOnly, skipSelected, hadGenericDone, selectedCodes, cleared } = workoutPickerCtx;
+    const dateKey = ym ? `${ym}-${String(day).padStart(2, '0')}` : '';
+
+    el.querySelector('#wPickerTitle').textContent = (colorOnly || showColors)
+      ? '종목별 색상 설정'
+      : `${formatWorkoutDateKo(dateKey)} 운동`;
+
+    const subEl = el.querySelector('#wPickerSub');
+    if (subEl) {
+      if (colorOnly) {
+        subEl.textContent = '색상을 선택하면 이 기기에 즉시 자동 저장됩니다.';
+      } else if (skipSelected) {
+        subEl.textContent = '면제(~) 선택됨 · 스트릭과 달성률 분모가 보호됩니다.';
+      } else if (hadGenericDone && selectedCodes.length === 0 && !cleared) {
+        subEl.textContent = '기존 완료 기록이 있습니다. 세부 종목을 고르거나 초기화할 수 있습니다.';
+      } else {
+        subEl.textContent = '여러 종목을 동시에 선택할 수 있습니다.';
+      }
+    }
+
+    renderWorkoutPickerGrid(el);
+    renderWorkoutPickerColors(el);
+
+    const skipBtn = el.querySelector('#btnWPickerSkip');
+    const clearBtn = el.querySelector('#btnWPickerClear');
+    const toggleBtn = el.querySelector('#btnWPickerColorsToggle');
+    const doneBtn = el.querySelector('#btnWPickerDone');
+    if (skipBtn) {
+      skipBtn.style.display = colorOnly ? 'none' : '';
+      skipBtn.classList.toggle('active', Boolean(skipSelected));
+    }
+    if (clearBtn) clearBtn.style.display = colorOnly ? 'none' : '';
+    if (toggleBtn) {
+      toggleBtn.style.display = colorOnly ? 'none' : '';
+      toggleBtn.classList.toggle('active', Boolean(showColors));
+    }
+    if (doneBtn) doneBtn.textContent = colorOnly ? '닫기' : '저장';
+  }
+
+  function openWorkoutPicker({ ym = '', day = 1, habitIdx = -1, openColors = false, colorOnly = false, onSaved = null }) {
+    let idx = habitIdx;
+    let existingCodes = [];
+    let skipSelected = false;
+    let hadGenericDone = false;
+
+    if (!colorOnly && ym) {
+      const habits = getEffectiveHabitsForMonth(ym);
+      if (idx < 0 || !habits[idx]) {
+        idx = habits.findIndex((h) => isWorkoutHabit(h));
+      }
+      const targetHabit = idx >= 0 ? habits[idx] : null;
+      existingCodes = targetHabit ? normalizeWorkoutCodes(targetHabit.details?.get?.(day) || []) : [];
+      skipSelected = Boolean(targetHabit?.skip?.has?.(day));
+      hadGenericDone = Boolean(targetHabit?.done?.has?.(day) && existingCodes.length === 0);
+    }
+
+    workoutPickerCtx = {
+      ym,
+      day,
+      habitIdx: idx,
+      showColors: Boolean(openColors || colorOnly),
+      colorOnly: Boolean(colorOnly),
+      selectedCodes: existingCodes,
+      skipSelected,
+      hadGenericDone,
+      cleared: false,
+      onSaved: typeof onSaved === 'function' ? onSaved : null
+    };
+    const el = ensureWorkoutPickerEl();
+    renderWorkoutPickerBody();
+    el.classList.add('open');
+  }
+
+  function closeWorkoutPicker() {
+    const el = document.getElementById('workoutPickerModal');
+    if (el) el.classList.remove('open');
+    workoutPickerCtx = null;
+  }
+
+  async function commitWorkoutPicker() {
+    if (!workoutPickerCtx || workoutPickerCtx.colorOnly) return;
+    const { ym, day, habitIdx, selectedCodes, skipSelected, hadGenericDone, cleared, onSaved } = workoutPickerCtx;
+    const codes = normalizeWorkoutCodes(selectedCodes);
+    const dStr = `${ym}-${String(day).padStart(2, '0')}`;
+    const mNum = Number(ym.slice(5, 7));
+    closeWorkoutPicker();
+
+    // Preserve existing generic done if user saved without touching selection/clear/skip
+    if (codes.length === 0 && !skipSelected && hadGenericDone && !cleared) {
+      if (onSaved) onSaved();
+      return;
+    }
+
+    const res = await mutateMonthlyHabits(ym, (habits) => {
+      let idx = habitIdx;
+      if (idx < 0 || !habits[idx]) {
+        idx = habits.findIndex((h) => isWorkoutHabit(h));
+      }
+      if (idx < 0) {
+        habits.push({
+          id: `h-${habits.length}`,
+          emoji: '💪',
+          name: '운동',
+          rule: 'daily',
+          weeklyTarget: null,
+          auto: null,
+          done: new Set(),
+          skip: new Set(),
+          details: new Map()
+        });
+        idx = habits.length - 1;
+      }
+      const h = habits[idx];
+      if (!h.details) h.details = new Map();
+      if (skipSelected) {
+        h.details.delete(day);
+        h.done.delete(day);
+        h.skip.add(day);
+      } else if (codes.length > 0) {
+        h.skip.delete(day);
+        h.done.add(day);
+        h.details.set(day, codes);
+      } else {
+        h.details.delete(day);
+        h.done.delete(day);
+        h.skip.delete(day);
+      }
+      return habits;
+    }, `bujo: workout ${dStr}`);
+
+    if (res && res.ok) {
+      const summary = skipSelected
+        ? `${mNum}/${day} 운동 면제(~)`
+        : (codes.length
+          ? `${mNum}/${day} 운동: ${codes.map((c) => WORKOUT_MAP[c].name).join(', ')}`
+          : `${mNum}/${day} 운동 초기화`);
+      setHabitInlineToast(summary, skipSelected ? 'amber' : 'green');
+    }
+    if (onSaved) onSaved();
+  }
+
   return {
     findLatestMonthlyContent,
     getEffectiveHabitsForMonth,
@@ -526,9 +896,15 @@ export function createHabitsUiController({ storage, withFileLock, persistFile, g
     openHabitModal,
     closeHabitModal,
     bindHabitModalEvents,
+    openWorkoutPicker,
+    closeWorkoutPicker,
+    getWorkoutColors: () => workoutColors,
+    getMonthlyViewMode: () => habitMonthlyViewMode,
+    getCalendarFilter: () => habitCalendarFilter,
     getMobileWeekIdx: (ym) => habitMobileWeekByMonth.get(ym),
     hasMobileWeekIdx: (ym) => habitMobileWeekByMonth.has(ym),
     resetDailyOffset: () => { habitDailyOffset = 0; habitSkipMode = false; },
+    requestScrollToHabits: () => { scrollToHabitsOnOpen = true; },
     consumeScrollToHabits: () => {
       if (!scrollToHabitsOnOpen) return false;
       scrollToHabitsOnOpen = false;
