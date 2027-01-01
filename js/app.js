@@ -685,7 +685,7 @@ document.getElementById('btnNewMonthly')?.addEventListener('click', async () => 
 document.getElementById('lightbox')?.addEventListener('click', closeLightbox);
 document.addEventListener('click', (e) => {
   closeMoreMenu();
-  document.querySelectorAll('.ctx-chip-wrap.open, .triage-wrap.picker-open, .triage-wrap.col-open')
+  document.querySelectorAll('.ctx-chip-wrap.open, .triage-wrap.picker-open, .triage-wrap.col-open, .daily-move-wrap.open, .add-date-wrap.open')
     .forEach((w) => w.classList.remove('open', 'picker-open', 'col-open'));
   if (!e.target.closest('.item.actions-open')) {
     document.querySelectorAll('.item.actions-open').forEach((i) => i.classList.remove('actions-open'));
@@ -711,7 +711,8 @@ document.addEventListener('keydown', (e) => {
     habitsUi.closeHabitModal();
     habitsUi.closeWorkoutPicker();
     routineUi.closeRoutineModal();
-    document.querySelectorAll('.ctx-chip-wrap.open').forEach((w) => w.classList.remove('open'));
+    document.querySelectorAll('.ctx-chip-wrap.open, .daily-move-wrap.open, .add-date-wrap.open')
+      .forEach((w) => w.classList.remove('open'));
   }
 });
 
@@ -837,7 +838,7 @@ function isUserActivelyEditing() {
   if (document.querySelector('.modal-overlay.open, .w-picker-backdrop.open')) return true;
   const active = document.activeElement;
   if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.isContentEditable)) return true;
-  if (document.querySelector('.ctx-chip-wrap.open, .triage-wrap.picker-open, .triage-wrap.col-open')) return true;
+  if (document.querySelector('.ctx-chip-wrap.open, .triage-wrap.picker-open, .triage-wrap.col-open, .daily-move-wrap.open, .add-date-wrap.open, .item-edit-box')) return true;
   return false;
 }
 

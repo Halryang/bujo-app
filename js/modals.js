@@ -4,9 +4,10 @@
 import {
   CONTEXT_MAP, addCollectionLinkToIndex, addDaysStr, addMonthsStr, baseName,
   detectNaturalDate, escapeAttr, escapeHtml, extractBulletBlock, extractContextTag,
-  formatBulletLine, insertBlockIntoSection, newCollectionTemplate, newDailyTemplate,
-  newInboxTemplate, newMonthlyTemplate, parseBulletLine, parseRepeatTag,
-  relativeAssetHref, searchVault, setBulletStatusAndMove, slugifyFilename, todayStr
+  formatBulletLine, insertBlockIntoSection, isValidDateStr, newCollectionTemplate,
+  newDailyTemplate, newInboxTemplate, newMonthlyTemplate, parseBulletLine,
+  parseRepeatTag, relativeAssetHref, searchVault, setBulletStatusAndMove,
+  slugifyFilename, todayStr
 } from './bujo-core.js';
 import {
   compressImage, extractYoutubeId, generateAssetFilename,
@@ -55,6 +56,8 @@ export function createModalsController({
   let activeComposeTray = '';
   let qAttachments = [];
   let nAttachments = [];
+
+  const getToday = () => todayStr() || storage.lastTreeInfo.today;
 
   // ============================================================
   // Conflict Modal (Queued — handles multi-file outbox conflicts without data loss)
@@ -249,8 +252,9 @@ export function createModalsController({
   function getEffectiveQuickTargetPath() {
     const selVal = document.getElementById('qTargetSelect').value;
     if (selVal === '__daily__') {
-      const today = storage.lastTreeInfo.today || todayStr();
-      const dateVal = document.getElementById('qDateInput').value || today;
+      const today = getToday();
+      const rawVal = document.getElementById('qDateInput').value;
+      const dateVal = isValidDateStr(rawVal) ? rawVal : today;
       return `bujo/daily/${dateVal}.md`;
     }
     return selVal;
@@ -262,18 +266,21 @@ export function createModalsController({
 
     const dateChip = document.getElementById('qChipDate');
     if (dateChip) {
-      dateChip.style.display = isDaily ? '' : 'none';
+      dateChip.style.display = '';
       if (isDaily) {
-        const today = storage.lastTreeInfo.today || todayStr();
-        const val = document.getElementById('qDateInput').value || today;
+        const today = getToday();
+        const rawVal = document.getElementById('qDateInput').value;
+        const val = isValidDateStr(rawVal) ? rawVal : today;
         const wk = formatWeekdayKo(val);
         let label = `${Number(val.slice(5, 7))}/${Number(val.slice(8, 10))} ${wk}`;
         if (val === today) label = `오늘 ${wk}`;
         else if (val === addDaysStr(today, 1)) label = `내일 ${wk}`;
+        else if (val === addDaysStr(today, 2)) label = `모레 ${wk}`;
         dateChip.textContent = label;
         dateChip.classList.add('set');
-      } else if (activeComposeTray === 'date') {
-        toggleComposeTray('');
+      } else {
+        dateChip.textContent = '📅 날짜 지정';
+        dateChip.classList.remove('set');
       }
     }
 
@@ -312,9 +319,10 @@ export function createModalsController({
       const secSel = document.getElementById('qSectionSelect');
       const secTxt = secSel && secSel.value ? ` · ## ${secSel.value}` : '';
       if (isDaily) {
-        const today = storage.lastTreeInfo.today || todayStr();
-        const val = document.getElementById('qDateInput').value || today;
-        destSum.textContent = `저장: ${val === today ? '오늘 데일리' : val}${secTxt}`;
+        const today = getToday();
+        const rawVal = document.getElementById('qDateInput').value;
+        const val = isValidDateStr(rawVal) ? rawVal : today;
+        destSum.textContent = `저장: ${val === today ? '오늘 데일리' : `${val} ${formatWeekdayKo(val)}`}${secTxt}`;
       } else {
         const optLabel = sel.selectedOptions[0]?.textContent || '문서';
         destSum.textContent = `저장: ${optLabel}${secTxt}`;
@@ -325,7 +333,7 @@ export function createModalsController({
   function updateQuickDateSuggestion() {
     const box = document.getElementById('qDateSuggest');
     if (!box) return;
-    const today = storage.lastTreeInfo.today || todayStr();
+    const today = getToday();
     const hit = detectNaturalDate(document.getElementById('qContentInput').value, today);
     const currentTarget = getEffectiveQuickTargetPath();
     if (!hit || currentTarget === `bujo/daily/${hit.date}.md`) {
@@ -339,25 +347,23 @@ export function createModalsController({
 
   function syncQuickDailyDateUI() {
     const isDaily = document.getElementById('qTargetSelect').value === '__daily__';
-    if (isDaily) {
-      const today = storage.lastTreeInfo.today || todayStr();
-      const dateInput = document.getElementById('qDateInput');
-      const val = dateInput.value || today;
-      document.getElementById('qDateWeekday').textContent = formatWeekdayKo(val);
-      document.querySelectorAll('#qDateChips [data-q-day-offset], #qDateChips [data-q-month-offset]').forEach((btn) => {
-        const expected = btn.dataset.qDayOffset !== undefined
-          ? addDaysStr(today, Number(btn.dataset.qDayOffset))
-          : addMonthsStr(today, Number(btn.dataset.qMonthOffset));
-        btn.classList.toggle('active', val === expected);
-      });
-    }
+    const today = getToday();
+    const dateInput = document.getElementById('qDateInput');
+    const val = isValidDateStr(dateInput.value) ? dateInput.value : today;
+    document.getElementById('qDateWeekday').textContent = formatWeekdayKo(val);
+    document.querySelectorAll('#qDateChips [data-q-day-offset], #qDateChips [data-q-month-offset]').forEach((btn) => {
+      const expected = btn.dataset.qDayOffset !== undefined
+        ? addDaysStr(today, Number(btn.dataset.qDayOffset))
+        : addMonthsStr(today, Number(btn.dataset.qMonthOffset));
+      btn.classList.toggle('active', isDaily && val === expected);
+    });
     syncComposeSummaryChips();
   }
 
   function populateComposeTargets(preferredPath = '') {
     const sel = document.getElementById('qTargetSelect');
     const vault = getVault();
-    const today = storage.lastTreeInfo.today || todayStr();
+    const today = getToday();
     const opts = [`<option value="__daily__">데일리 로그 (날짜 지정)</option>`];
     if (vault) {
       for (const ib of vault.inbox) opts.push(`<option value="${escapeAttr(ib.path)}">인박스 · ${escapeHtml(ib.title)}</option>`);
@@ -435,11 +441,13 @@ export function createModalsController({
     const st = getState();
     qAttachments = [];
     nAttachments = [];
+    qSym = 'todo';
     qRepeat = '';
     qCtx = 'none';
     activeComposeTray = '';
     document.querySelectorAll('#composeQuickPane [data-tray-panel]').forEach((p) => p.classList.remove('open'));
     document.querySelectorAll('#qSummaryBar [data-q-tray]').forEach((c) => c.classList.remove('active'));
+    document.querySelectorAll('#qMetaChips [data-q-sym]').forEach((b) => b.classList.toggle('active', b.dataset.qSym === 'todo'));
     document.querySelectorAll('#qCtxChips [data-q-ctx]').forEach((b) => b.classList.toggle('active', b.dataset.qCtx === 'none'));
     document.querySelectorAll('#qRepeatChips [data-q-repeat]').forEach((b) => b.classList.toggle('active', b.dataset.qRepeat === ''));
     renderComposeAttachments('quick');
@@ -450,7 +458,7 @@ export function createModalsController({
     document.getElementById('nTitleInput').value = '';
     document.getElementById('nBodyInput').value = '';
     document.getElementById('nTypeSelect').value = noteType;
-    document.getElementById('nDateInput').value = storage.lastTreeInfo.today || todayStr();
+    document.getElementById('nDateInput').value = getToday();
     updateNoteTypeFields();
     populateComposeTargets(preferredTarget || (st.viewMode === 'file' ? st.currentPath : ''));
     updateQuickDateSuggestion();
@@ -674,21 +682,27 @@ export function createModalsController({
     document.getElementById('qDateChips')?.addEventListener('click', (e) => {
       const btn = e.target.closest('[data-q-day-offset], [data-q-month-offset]');
       if (!btn) return;
-      const today = storage.lastTreeInfo.today || todayStr();
+      const today = getToday();
       const nextDate = btn.dataset.qDayOffset !== undefined
         ? addDaysStr(today, Number(btn.dataset.qDayOffset))
         : addMonthsStr(today, Number(btn.dataset.qMonthOffset));
+      document.getElementById('qTargetSelect').value = '__daily__';
       document.getElementById('qDateInput').value = nextDate;
       populateComposeSections(getEffectiveQuickTargetPath(), Boolean(extractYoutubeId(document.getElementById('qContentInput').value)));
       syncQuickDailyDateUI();
       updateQuickDateSuggestion();
       toggleComposeTray('');
     });
-    document.getElementById('qDateInput')?.addEventListener('change', () => {
+    const onQuickDateInputChanged = () => {
+      const val = document.getElementById('qDateInput')?.value || '';
+      if (!isValidDateStr(val)) return;
+      document.getElementById('qTargetSelect').value = '__daily__';
       populateComposeSections(getEffectiveQuickTargetPath(), Boolean(extractYoutubeId(document.getElementById('qContentInput').value)));
       syncQuickDailyDateUI();
       updateQuickDateSuggestion();
-    });
+    };
+    document.getElementById('qDateInput')?.addEventListener('input', onQuickDateInputChanged);
+    document.getElementById('qDateInput')?.addEventListener('change', onQuickDateInputChanged);
 
     document.getElementById('qContentInput')?.addEventListener('input', updateQuickDateSuggestion);
     document.getElementById('qDateSuggest')?.addEventListener('click', (e) => {
@@ -748,10 +762,16 @@ export function createModalsController({
       btn.disabled = true;
       btn.textContent = '저장 중...';
       try {
-        const today = storage.lastTreeInfo.today || todayStr();
+        const today = getToday();
         const ymNow = today.slice(0, 7);
 
         if (composeTab === 'quick') {
+          const isDailyTarget = document.getElementById('qTargetSelect').value === '__daily__';
+          const rawDateVal = document.getElementById('qDateInput').value;
+          if (isDailyTarget && rawDateVal && !isValidDateStr(rawDateVal)) {
+            showToast('날짜 형식이 올바르지 않습니다. 날짜를 다시 선택해 주세요.');
+            return;
+          }
           const targetPath = getEffectiveQuickTargetPath();
           const dailyMatch = targetPath.match(/^bujo\/daily\/(\d{4}-\d{2}-\d{2})\.md$/);
           let text = document.getElementById('qContentInput').value.trim();
@@ -796,7 +816,14 @@ export function createModalsController({
           });
           if (res.ok) {
             closeComposeModal();
-            showToast(res.queued ? '오프라인 대기열에 저장되었습니다.' : '기록이 저장되었습니다.', '열기', () => openFile(targetPath));
+            const savedLabel = res.queued
+              ? '오프라인 대기열에 저장되었습니다.'
+              : (dailyMatch
+                ? (dailyMatch[1] === today
+                  ? '오늘 데일리에 저장되었습니다.'
+                  : `${dailyMatch[1]} ${formatWeekdayKo(dailyMatch[1])}에 저장되었습니다.`)
+                : '기록이 저장되었습니다.');
+            showToast(savedLabel, '열기', () => openFile(targetPath));
             const st = getState();
             if (st.currentPath === targetPath) renderCanvas();
             else if (st.viewMode === 'contexts') renderContextsCanvas();

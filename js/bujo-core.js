@@ -58,12 +58,22 @@ export function parseRepeatTag(text) {
   return m ? m[1] : '';
 }
 
+export function isValidDateStr(dateStr) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(dateStr || ''))) return false;
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const dt = new Date(y, m - 1, d);
+  return dt.getFullYear() === y && dt.getMonth() + 1 === m && dt.getDate() === d;
+}
+
 export function detectNaturalDate(text, baseToday, { weekStartsOn = DEFAULT_WEEK_STARTS_ON } = {}) {
   const s = String(text || '').trim();
-  if (!s || !/^\d{4}-\d{2}-\d{2}$/.test(String(baseToday || ''))) return null;
-  if (/(?:^|\s)내일(?:\s|$|[,.!?])/.test(s)) return { date: addDaysStr(baseToday, 1), label: '내일' };
-  if (/(?:^|\s)모레(?:\s|$|[,.!?])/.test(s)) return { date: addDaysStr(baseToday, 2), label: '모레' };
-  if (/(?:^|\s)글피(?:\s|$|[,.!?])/.test(s)) return { date: addDaysStr(baseToday, 3), label: '글피' };
+  if (!s || !isValidDateStr(baseToday)) return null;
+
+  const koEnd = '(?=\\s|$|[,.!?~)]|까지|부터|은|는|이|가|에|도|의|로|전|오전|오후|아침|점심|저녁|밤)';
+  if (new RegExp(`(?:^|\\s)오늘${koEnd}`).test(s)) return { date: baseToday, label: '오늘' };
+  if (new RegExp(`(?:^|\\s)내일${koEnd}`).test(s)) return { date: addDaysStr(baseToday, 1), label: '내일' };
+  if (new RegExp(`(?:^|\\s)모레${koEnd}`).test(s)) return { date: addDaysStr(baseToday, 2), label: '모레' };
+  if (new RegExp(`(?:^|\\s)글피${koEnd}`).test(s)) return { date: addDaysStr(baseToday, 3), label: '글피' };
 
   const daysLater = s.match(/(\d{1,3})\s*일\s*(?:후|뒤)/);
   if (daysLater) {
@@ -86,7 +96,14 @@ export function detectNaturalDate(text, baseToday, { weekStartsOn = DEFAULT_WEEK
     return { date: addDaysStr(baseToday, diff), label: wkMatch[0] };
   }
 
-  const mdMatch = s.match(/(\d{1,2})\s*월\s*(\d{1,2})\s*일/);
+  const isoMatch = s.match(/(?:^|\s)(\d{4})[-./](\d{1,2})[-./](\d{1,2})(?=\s|$|[,.!?~)까지부터은는이가에도의로])/);
+  if (isoMatch) {
+    const cand = `${isoMatch[1]}-${String(Number(isoMatch[2])).padStart(2, '0')}-${String(Number(isoMatch[3])).padStart(2, '0')}`;
+    if (isValidDateStr(cand)) return { date: cand, label: cand };
+  }
+
+  const mdMatch = s.match(/(\d{1,2})\s*월\s*(\d{1,2})\s*일/) ||
+    s.match(/(?:^|\s)(\d{1,2})\/(\d{1,2})(?=\s|$|[,.!?~)까지부터은는이가에도의로])/);
   if (mdMatch) {
     const mo = Number(mdMatch[1]);
     const dy = Number(mdMatch[2]);
@@ -100,6 +117,15 @@ export function detectNaturalDate(text, baseToday, { weekStartsOn = DEFAULT_WEEK
         }
       }
     }
+  }
+
+  const bareWk = s.match(/(?:^|\s)([월화수목금토일])요일(?=\s|$|[,.!?~)까지부터은는이가에도의로])/);
+  if (bareWk) {
+    const [y, m, d] = baseToday.split('-').map(Number);
+    const curDow = new Date(y, m - 1, d).getDay();
+    let diff = (wkMap[bareWk[1]] - curDow + 7) % 7;
+    if (diff === 0) diff = 7;
+    return { date: addDaysStr(baseToday, diff), label: `${bareWk[1]}요일` };
   }
   return null;
 }
@@ -421,6 +447,68 @@ export function setBulletStatusAndMove(arr, idx, targetKind = null) {
   }
   insertBlockIntoSection(next, targetRe, block, targetRe.source.includes('완료') ? '## 완료' : '## 할 일');
   return next;
+}
+
+export function getDailyTargetSectionForBullet(parsed) {
+  if (!parsed) return { secRegex: /^할\s*일$/, fallbackHeading: '## 할 일' };
+  if (parsed.kind === 'done') return { secRegex: /^완료$/, fallbackHeading: '## 완료' };
+  if (parsed.kind === 'event') return { secRegex: /^일정\s*·\s*핵심$/, fallbackHeading: '## 일정 · 핵심' };
+  if (parsed.kind === 'note') return { secRegex: /^메모(?:\s*·\s*회고)?$/, fallbackHeading: '## 메모 · 회고' };
+  return { secRegex: /^할\s*일$/, fallbackHeading: '## 할 일' };
+}
+
+export function removeBulletBlockFromLines(arr, lineIndex, blockLength) {
+  const next = arr.slice();
+  next.splice(lineIndex, blockLength);
+  if (lineIndex > 0 && lineIndex < next.length && next[lineIndex - 1].trim() === '' && next[lineIndex].trim() === '') {
+    next.splice(lineIndex, 1);
+  }
+  return next;
+}
+
+export function prepareDailyReschedule({
+  srcContent,
+  lineIndex,
+  editedText = null,
+  keepTrace = false
+}) {
+  const srcLines = String(srcContent || '').split(/\r?\n/);
+  if (lineIndex < 0 || lineIndex >= srcLines.length) return { ok: false, error: '이동할 항목을 찾을 수 없습니다.' };
+  const parsed = parseBulletLine(srcLines[lineIndex]);
+  if (!parsed) return { ok: false, error: '불렛 항목만 이동할 수 있습니다.' };
+
+  const block = extractBulletBlock(srcLines, lineIndex);
+  const origIndentLen = (parsed.indent || '').length;
+  const nextText = editedText !== null && editedText !== undefined ? String(editedText) : parsed.text;
+  const movedHead = formatBulletLine(parsed, { indent: '', text: nextText });
+  const movedBlock = block.map((ln, idx) => {
+    if (idx === 0) return movedHead;
+    if (origIndentLen > 0) {
+      const stripRe = new RegExp(`^\\s{1,${origIndentLen}}`);
+      return ln.replace(stripRe, '');
+    }
+    return ln;
+  });
+
+  let nextSrcLines;
+  if (keepTrace && (parsed.kind === 'todo' || parsed.kind === 'priority')) {
+    const withText = srcLines.slice();
+    withText[lineIndex] = formatBulletLine(parsed, { text: nextText });
+    nextSrcLines = setBulletStatusAndMove(withText, lineIndex, 'migrated') || withText;
+  } else {
+    nextSrcLines = removeBulletBlockFromLines(srcLines, lineIndex, block.length);
+  }
+
+  const section = getDailyTargetSectionForBullet(parsed);
+  return {
+    ok: true,
+    originalLine: srcLines[lineIndex],
+    blockLength: block.length,
+    movedBlock,
+    nextSrcContent: nextSrcLines.join('\n'),
+    secRegex: section.secRegex,
+    fallbackHeading: section.fallbackHeading
+  };
 }
 
 // ============================================================

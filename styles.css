@@ -2,6 +2,7 @@
 * { box-sizing: border-box; margin: 0; padding: 0; }
 
 :root {
+  color-scheme: light;
   --bw-bg: #FBFBF9;
   --bw-sidebar: #F4F4F1;
   --bw-topbar: #FBFBF9;
@@ -43,6 +44,7 @@
 }
 
 body.dark {
+  color-scheme: dark;
   --bw-bg: #1B1B1D;
   --bw-sidebar: #151517;
   --bw-topbar: #1B1B1D;
@@ -480,6 +482,99 @@ pre.md-codeblock code { font-family: inherit; background: none; padding: 0; }
   flex: 1; border: none; outline: none; background: var(--bw-hover); color: var(--bw-text);
   font-family: var(--bw-font); font-size: 15.5px; line-height: 1.65; padding: 2px 6px; border-radius: 4px;
 }
+
+/* Inline Daily Item Editor (Text + Date Change & Move) */
+.item.editing { background: var(--bw-sidebar); padding: 10px; }
+.item.editing .item-more-btn, .item.editing .item-actions { display: none; }
+.item-edit-box {
+  flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 8px;
+  font-family: var(--bw-ui-font);
+}
+.item-edit-text {
+  width: 100%; background: var(--bw-card); border: 1px solid var(--bw-border-strong);
+  border-radius: 8px; padding: 7px 10px; font-size: 15px; line-height: 1.5;
+}
+.item-edit-text:focus { border-color: var(--bw-accent); }
+.item-edit-date-row {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
+}
+.item-edit-date-lbl {
+  font-size: 12px; font-weight: 600; color: var(--bw-text-soft); white-space: nowrap;
+}
+.item-edit-chips { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+.dm-chip {
+  border: 1px solid var(--bw-border-strong); background: var(--bw-card); color: var(--bw-text-soft);
+  font-family: var(--bw-ui-font); font-size: 12px; font-weight: 500;
+  padding: 3px 8px; border-radius: 999px; cursor: pointer; white-space: nowrap; line-height: 1.35;
+}
+.dm-chip:hover { color: var(--bw-text); border-color: var(--bw-text-soft); }
+.dm-chip.active { background: var(--bw-text); color: var(--bw-bg); border-color: var(--bw-text); font-weight: 600; }
+.item-edit-date-inp, .dm-date-inp {
+  border: 1px solid var(--bw-border-strong); background: var(--bw-card); color: var(--bw-text);
+  font-family: var(--bw-ui-font); font-size: 12.5px; padding: 4px 8px; border-radius: 7px; outline: none;
+  min-height: 28px;
+}
+.item-edit-date-inp:focus, .dm-date-inp:focus { border-color: var(--bw-accent); }
+.item-edit-date-badge {
+  font-size: 12px; font-weight: 600; color: var(--bw-text-soft); white-space: nowrap;
+}
+.item-edit-date-badge.is-moved { color: var(--bw-accent); }
+.item-edit-foot {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;
+  padding-top: 2px;
+}
+.item-edit-trace {
+  display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--bw-text-soft); cursor: pointer;
+}
+.item-edit-trace input { width: 14px; height: 14px; accent-color: var(--bw-accent); }
+.item-edit-btns { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; }
+.micro-btn.primary {
+  background: var(--bw-text); color: var(--bw-bg); border-color: var(--bw-text); font-weight: 600;
+}
+.micro-btn.primary:hover { opacity: 0.88; background: var(--bw-text); color: var(--bw-bg); }
+.micro-btn:disabled { opacity: 0.45; cursor: default; }
+
+/* Quick Date-Move Popover (Daily Action Bar, Contexts View & Inline Add Row) */
+.daily-move-wrap, .add-date-wrap {
+  position: relative; display: inline-flex; align-items: center; flex-shrink: 0;
+}
+.daily-move-pop {
+  display: none; position: absolute; left: 0; top: calc(100% + 5px); z-index: 45;
+  background: var(--bw-card); border: 1px solid var(--bw-border-strong); border-radius: 10px;
+  padding: 9px 10px; box-shadow: 0 10px 28px rgba(0,0,0,0.18);
+  flex-direction: column; gap: 7px; min-width: 224px; max-width: calc(100vw - 24px);
+}
+.daily-move-wrap.open .daily-move-pop,
+.add-date-wrap.open .daily-move-pop { display: flex; }
+.dm-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.dm-custom { display: flex; align-items: center; gap: 6px; }
+.dm-custom .dm-date-inp { flex: 1; min-width: 0; }
+.dm-custom .go-btn {
+  border: none; background: var(--bw-accent); color: #fff; font-family: var(--bw-ui-font);
+  font-size: 12px; font-weight: 600; padding: 5px 10px; border-radius: 7px; cursor: pointer; flex-shrink: 0;
+}
+.dm-custom .go-btn:hover { filter: brightness(0.95); }
+.ctx-dm-btn {
+  border: none; background: transparent; color: var(--bw-text-soft); cursor: pointer;
+  font-size: 12px; padding: 1px 4px; border-radius: 5px; line-height: 1.2; opacity: 0.72;
+}
+.ctx-dm-btn:hover { background: var(--bw-hover); opacity: 1; }
+.add-date-btn {
+  border: 1px solid var(--bw-border-strong); background: var(--bw-card); color: var(--bw-text-soft);
+  font-family: var(--bw-ui-font); font-size: 12px; font-weight: 500;
+  padding: 2px 7px; border-radius: 999px; cursor: pointer; white-space: nowrap; flex-shrink: 0;
+}
+.add-date-btn:hover { color: var(--bw-text); border-color: var(--bw-text-soft); }
+.add-date-btn.is-other-day {
+  background: var(--bw-accent-bg); color: var(--bw-accent); border-color: var(--bw-accent-bd); font-weight: 600;
+}
+.add-submit-btn {
+  border: none; background: var(--bw-text); color: var(--bw-bg);
+  font-family: var(--bw-ui-font); font-size: 12px; font-weight: 600;
+  padding: 4px 9px; border-radius: 999px; cursor: pointer; flex-shrink: 0;
+}
+.add-submit-btn:hover { opacity: 0.88; }
+.add-date-suggest { margin: 2px 0 6px; padding-left: 4px; }
 
 /* Task micro actions inside drawer */
 .item-micro { display: inline-flex; align-items: center; gap: 4px; }
@@ -1064,6 +1159,11 @@ body.mobile-drawer-open .sidebar-backdrop { display: block; }
   .ctx-pill { padding: 5px 10px; font-size: 12px; }
   .ctx-opt { padding: 8px 10px; font-size: 13px; }
   .callout-body { padding: 8px 14px 14px 16px; }
+  .add-row { flex-wrap: wrap; gap: 6px; padding: 8px 10px; }
+  .add-row .add-input { order: -1; flex: 1 0 100%; font-size: 15px; line-height: 1.5; padding-bottom: 4px; border-bottom: 1px solid var(--bw-border); }
+  .add-row .add-submit-btn { margin-left: auto; padding: 5px 11px; }
+  .dm-chip { padding: 5px 9px; }
+  .item-edit-date-inp, .dm-date-inp { min-height: 34px; font-size: 13px; }
 }
 
 /* ============================================================

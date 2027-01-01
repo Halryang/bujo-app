@@ -1,11 +1,11 @@
 // Views Controller: Sidebar Navigation, Contexts View, Document Canvas, Inbox Triage.
 
 import {
-  CONTEXT_MAP, addDaysStr, baseName, escapeAttr, escapeHtml,
+  CONTEXT_MAP, addDaysStr, baseName, detectNaturalDate, escapeAttr, escapeHtml,
   extractBulletBlock, extractContextTag, formatBulletLine,
-  getOrderedContextKeys, insertBlockIntoSection, newDailyTemplate,
-  nextMondayStr, parseBulletLine, parseFrontmatter, resolveRelativePath,
-  setBulletStatusAndMove, setLineContextTag, sortPriorityFirst,
+  getOrderedContextKeys, insertBlockIntoSection, isValidDateStr, newDailyTemplate,
+  nextMondayStr, parseBulletLine, parseFrontmatter, prepareDailyReschedule,
+  resolveRelativePath, setBulletStatusAndMove, setLineContextTag, sortPriorityFirst,
   stripContextTag, todayStr, togglePriorityLine
 } from './bujo-core.js';
 import {
@@ -52,6 +52,139 @@ export function createViewsController({
   uploadAndFormatImage,
   moveTaskToContext
 }) {
+  const getToday = () => todayStr() || storage.lastTreeInfo.today;
+
+  function formatWeekdayKo(dateStr) {
+    if (!isValidDateStr(dateStr)) return '';
+    const [y, m, d] = dateStr.split('-').map(Number);
+    const names = ['일', '월', '화', '수', '목', '금', '토'];
+    return `(${names[new Date(y, m - 1, d).getDay()]})`;
+  }
+
+  function formatCompactDateLabel(dateStr, today = getToday()) {
+    if (!isValidDateStr(dateStr)) return '날짜';
+    const wk = formatWeekdayKo(dateStr);
+    if (dateStr === today) return `오늘 ${wk}`;
+    if (dateStr === addDaysStr(today, 1)) return `내일 ${wk}`;
+    if (dateStr === addDaysStr(today, 2)) return `모레 ${wk}`;
+    return `${Number(dateStr.slice(5, 7))}/${Number(dateStr.slice(8, 10))} ${wk}`;
+  }
+
+  function buildQuickDatePopoverHtml(currentDate, today = getToday(), { includeGo = true } = {}) {
+    const dToday = today;
+    const dTomorrow = addDaysStr(today, 1);
+    const dPlus2 = addDaysStr(today, 2);
+    const dPlus7 = addDaysStr(today, 7);
+    const dNextMon = nextMondayStr(today);
+    const presets = [
+      { label: '오늘', date: dToday },
+      { label: '내일', date: dTomorrow },
+      { label: '+2일', date: dPlus2 },
+      { label: '+1주', date: dPlus7 },
+      { label: '다음 월', date: dNextMon }
+    ];
+    const chipsHtml = presets.map((p) =>
+      `<button type="button" class="dm-chip${currentDate === p.date ? ' active' : ''}" data-dm-date="${p.date}" title="${p.date} ${formatWeekdayKo(p.date)}">${p.label}</button>`
+    ).join('');
+    const pickerVal = isValidDateStr(currentDate) ? currentDate : dTomorrow;
+    return (
+      `<div class="dm-chips">${chipsHtml}</div>` +
+      `<div class="dm-custom">` +
+        `<input type="date" class="dm-date-inp" value="${pickerVal}" />` +
+        (includeGo ? `<button type="button" class="go-btn" data-dm-go="1">이동</button>` : '') +
+      `</div>`
+    );
+  }
+
+  async function rescheduleDailyItem({
+    srcPath,
+    lineIndex,
+    targetDate,
+    editedText = null,
+    keepTrace = false
+  }) {
+    if (!isValidDateStr(targetDate)) {
+      showToast('올바른 날짜를 선택해 주세요.');
+      return { ok: false };
+    }
+    const srcDailyMatch = String(srcPath || '').match(/^bujo\/daily\/(\d{4}-\d{2}-\d{2})\.md$/i);
+    const srcDate = srcDailyMatch ? srcDailyMatch[1] : '';
+
+    // Same date: only apply text edit in-place
+    if (srcDate && srcDate === targetDate) {
+      if (editedText === null) return { ok: true, moved: false };
+      return withFileLock(srcPath, async () => {
+        const raw = srcPath === getState().currentPath ? getState().currentContent : storage.filesMap.get(srcPath);
+        if (typeof raw !== 'string') return { ok: false };
+        const arr = raw.split(/\r?\n/);
+        const b = parseBulletLine(arr[lineIndex]);
+        if (!b) return { ok: false };
+        const nextLine = formatBulletLine(b, { text: editedText });
+        if (nextLine === arr[lineIndex]) return { ok: true, moved: false };
+        arr[lineIndex] = nextLine;
+        const res = await persistFile(srcPath, arr.join('\n'), { commitMsg: 'bujo: edit item' });
+        return { ok: Boolean(res?.ok), moved: false };
+      });
+    }
+
+    const srcRawInitial = srcPath === getState().currentPath ? getState().currentContent : storage.filesMap.get(srcPath);
+    if (typeof srcRawInitial !== 'string') {
+      showToast('원본 문서를 찾을 수 없습니다.');
+      return { ok: false };
+    }
+    const initialPrep = prepareDailyReschedule({
+      srcContent: srcRawInitial,
+      lineIndex,
+      editedText,
+      keepTrace
+    });
+    if (!initialPrep.ok) {
+      showToast(initialPrep.error || '항목을 이동할 수 없습니다.');
+      return { ok: false };
+    }
+
+    const dstPath = `bujo/daily/${targetDate}.md`;
+    const addRes = await appendEntryToFile(dstPath, initialPrep.movedBlock, {
+      secRegex: initialPrep.secRegex,
+      fallbackHeading: initialPrep.fallbackHeading,
+      createTemplateFn: () => newDailyTemplate(targetDate)
+    });
+    if (!addRes || !addRes.ok) return { ok: false };
+
+    const rmRes = await withFileLock(srcPath, async () => {
+      const latestSrc = srcPath === getState().currentPath ? getState().currentContent : storage.filesMap.get(srcPath);
+      if (typeof latestSrc !== 'string') return { ok: false };
+      const latestLines = latestSrc.split(/\r?\n/);
+      let resolvedIdx = lineIndex;
+      if (latestLines[resolvedIdx] !== initialPrep.originalLine) {
+        resolvedIdx = latestLines.indexOf(initialPrep.originalLine);
+      }
+      if (resolvedIdx < 0) return { ok: true };
+      const finalPrep = prepareDailyReschedule({
+        srcContent: latestSrc,
+        lineIndex: resolvedIdx,
+        editedText,
+        keepTrace
+      });
+      if (!finalPrep.ok) return { ok: false };
+      return persistFile(srcPath, finalPrep.nextSrcContent, {
+        commitMsg: keepTrace ? `bujo: migrate item to ${targetDate}` : `bujo: move item to ${targetDate}`
+      });
+    });
+
+    if (!rmRes || !rmRes.ok) {
+      showToast(`${targetDate}에는 추가됐으나 원본 정리에 실패했습니다. 중복 여부를 확인해 주세요.`);
+      return { ok: false };
+    }
+
+    if (getState().viewMode === 'contexts') renderContextsCanvas();
+    else renderCanvas();
+
+    const wk = formatWeekdayKo(targetDate);
+    showToast(`${targetDate} ${wk}로 이동됨`, '열기', () => openFile(dstPath));
+    return { ok: true, moved: true, dstPath };
+  }
+
   function makeNavBtn(item, badge = '') {
     const st = getState();
     const active = st.viewMode === 'file' && item.path === st.currentPath ? 'active' : '';
@@ -62,7 +195,7 @@ export function createViewsController({
     const vault = getVault();
     if (!vault) return;
     const st = getState();
-    const today = storage.lastTreeInfo.today || todayStr();
+    const today = getToday();
     const tomorrow = addDaysStr(today, 1);
     const defCtx = storage.lastTreeInfo.defaultContext || '';
 
@@ -423,6 +556,12 @@ export function createViewsController({
         const srcLabel = t.sourceGroup === 'daily' ? t.sourceName : t.sourceTitle;
         const chipHtml = buildContextChipHtml(t.context, t.lineIndex, '', t.path);
         const prioBtnHtml = `<button type="button" class="prio-toggle-btn${t.priority ? ' active' : ''}" data-ctx-prio-path="${escapeAttr(t.path)}" data-ctx-prio-line="${t.lineIndex}" aria-pressed="${t.priority ? 'true' : 'false'}" title="${t.priority ? '중요 표시 해제' : '중요 할 일(*)로 지정'}">${t.priority ? '★' : '☆'}</button>`;
+        const ctxMoveHtml = t.sourceGroup === 'daily'
+          ? `<span class="daily-move-wrap ctx-dm-wrap" data-dm-path="${escapeAttr(t.path)}" data-dm-line="${t.lineIndex}" data-dm-cur="${escapeAttr(t.sourceName)}">` +
+              `<button type="button" class="ctx-dm-btn" data-dm-toggle="1" title="다른 날짜로 이동">📅</button>` +
+              `<div class="daily-move-pop">${buildQuickDatePopoverHtml(t.sourceName)}</div>` +
+            `</span>`
+          : '';
         return (
           `<div class="ctx-row${t.priority ? ' is-priority' : ''}">` +
             `<span class="glyph ctx-draggable ${glyphCls}" draggable="true" data-drag-path="${escapeAttr(t.path)}" data-drag-line="${t.lineIndex}" data-drag-ctx="${escapeAttr(t.context || '')}" data-ctx-toggle-path="${escapeAttr(t.path)}" data-ctx-toggle-line="${t.lineIndex}" title="클릭: 완료 처리 · 드래그: 영역 이동">${glyph}</span>` +
@@ -430,6 +569,7 @@ export function createViewsController({
               `<div class="ctx-row-text">${renderInline(t.cleanText, { currentPath: t.path, isGithubMode: storage.isGithubMode })}</div>` +
               `<div class="ctx-row-meta">` +
                 `<button type="button" class="ctx-src-link" data-jump-file="${escapeAttr(t.path)}">${escapeHtml(srcLabel)}</button>` +
+                ctxMoveHtml +
               `</div>` +
             `</div>` +
             prioBtnHtml + chipHtml +
@@ -530,6 +670,7 @@ export function createViewsController({
     dragCtrl.bindContextPopovers(canvas, async (taskPath, lineIdx, newCtx) => {
       await moveTaskToContext({ path: taskPath, lineIndex: lineIdx, fromCtx: '__force__' }, newCtx);
     });
+    bindDailyMovePopovers(canvas);
 
     canvas.querySelectorAll('[data-ctx-add-prio]').forEach((btn) => {
       btn.addEventListener('click', (e) => {
@@ -547,7 +688,7 @@ export function createViewsController({
           const ctxKey = inp.dataset.ctxAdd;
           const prioBtn = inp.closest('.ctx-quick-add')?.querySelector('.ctx-add-prio');
           const isPrio = Boolean(prioBtn && prioBtn.classList.contains('active'));
-          const today = storage.lastTreeInfo.today || todayStr();
+          const today = getToday();
           const line = setLineContextTag(`- [ ] ${isPrio ? '* ' : ''}${inp.value.trim()}`, ctxKey);
           const r = await appendEntryToFile(`bujo/daily/${today}.md`, [line], {
             secRegex: /^할\s*일$/, fallbackHeading: '## 할 일',
@@ -607,7 +748,7 @@ export function createViewsController({
     const vault = getVault();
     const inlineOpts = { currentPath: st.currentPath, isGithubMode: storage.isGithubMode };
     const lines = st.currentContent.split(/\r?\n/);
-    const today = storage.lastTreeInfo.today || todayStr();
+    const today = getToday();
     const defCtx = storage.lastTreeInfo.defaultContext || '';
     const dailyMatch = st.currentPath.match(/^bujo\/daily\/(\d{4}-\d{2}-\d{2})\.md$/i);
     const monthlyMatch = st.currentPath.match(/^bujo\/(\d{4}-\d{2})\.md$/i);
@@ -649,15 +790,25 @@ export function createViewsController({
 
     const addQuickAddAt = (insertLineIdx, secId) => {
       if (st.currentReadonly) return '';
+      const curDailyDate = dailyMatch ? dailyMatch[1] : '';
+      const datePickerHtml = curDailyDate
+        ? `<span class="add-date-wrap" data-add-date="${curDailyDate}">` +
+            `<button type="button" class="add-date-btn" data-add-date-toggle="1" title="저장할 날짜 변경">${escapeHtml(formatCompactDateLabel(curDailyDate, today))}</button>` +
+            `<div class="daily-move-pop add-date-pop">${buildQuickDatePopoverHtml(curDailyDate, today, { includeGo: false })}</div>` +
+          `</span>`
+        : '';
       return wrapBlk(
-        `<div class="add-row collapsed" data-insert="${insertLineIdx}" data-add-sec="${secId}">` +
+        `<div class="add-row collapsed" data-insert="${insertLineIdx}" data-add-sec="${secId}"${curDailyDate ? ` data-cur-daily="${curDailyDate}"` : ''}>` +
           `<button type="button" class="sym-pick" data-sym="todo" title="기호 변경 (• / * / ○ / –)">•</button>` +
           `<button type="button" class="ctx-add-pick" data-add-ctx="none" title="영역 직접 선택">영역</button>` +
+          datePickerHtml +
           `<input class="add-input" placeholder="새 항목 또는 URL 입력 후 Enter..." />` +
+          `<button type="button" class="add-submit-btn" data-row-submit="1" title="항목 추가">추가</button>` +
           `<button type="button" class="add-tool-btn" data-row-link="1" title="스마트 링크/유튜브 추가">🔗</button>` +
           `<button type="button" class="add-tool-btn" data-row-img="1" title="이미지 첨부 (자동 WebP 압축)">🖼️</button>` +
           `<button type="button" class="add-tool-btn" data-row-close="1" title="닫기">×</button>` +
-        `</div>`
+        `</div>` +
+        (curDailyDate ? `<div class="add-date-suggest" data-add-suggest-sec="${secId}" style="display:none"></div>` : '')
       );
     };
 
@@ -685,7 +836,14 @@ export function createViewsController({
         ? `<span class="item-micro"><button type="button" class="micro-btn" data-cancel-line="${lineIdx}" title="의식적 취소 (~)">~ 취소</button></span>`
         : '';
       const editBtnHtml = (!st.currentReadonly && !isEmptyBullet)
-        ? `<button type="button" class="micro-btn item-edit-btn" data-tap-edit-line="${lineIdx}" title="내용 수정">✎ 수정</button>`
+        ? `<button type="button" class="micro-btn item-edit-btn" data-tap-edit-line="${lineIdx}" title="${dailyMatch ? '내용 · 날짜 수정' : '내용 수정'}">✎ 수정</button>`
+        : '';
+
+      const dailyMoveHtml = (!st.currentReadonly && dailyMatch && !isEmptyBullet)
+        ? `<span class="daily-move-wrap" data-dm-path="${escapeAttr(st.currentPath)}" data-dm-line="${lineIdx}" data-dm-cur="${escapeAttr(dailyMatch[1])}">` +
+            `<button type="button" class="micro-btn item-date-btn" data-dm-toggle="1" title="다른 날짜로 바로 이동">📅 날짜 이동</button>` +
+            `<div class="daily-move-pop">${buildQuickDatePopoverHtml(dailyMatch[1], today)}</div>` +
+          `</span>`
         : '';
 
       let triageHtml = '';
@@ -716,15 +874,15 @@ export function createViewsController({
       const glyphCls = `${b.cls}${canDragCtx ? ' ctx-draggable' : ''}`;
       const glyphTitle = canDragCtx ? '클릭: 완료 전환 · 드래그: 영역 이동' : '클릭해 상태 전환';
 
-      const hasActions = Boolean(!st.currentReadonly && !isEmptyBullet && (prioToggleHtml || ctxChipHtml || microHtml || editBtnHtml || triageHtml));
+      const hasActions = Boolean(!st.currentReadonly && !isEmptyBullet && (prioToggleHtml || ctxChipHtml || dailyMoveHtml || microHtml || editBtnHtml || triageHtml));
       const inlineCtxTagHtml = (!groupedInContext && ctxTag && !isEmptyBullet && !st.currentReadonly)
         ? `<span class="item-inline-ctx ctx-tone ${CONTEXT_MAP[ctxTag]?.cls || ''}">@${escapeHtml(ctxTag)}</span>`
         : '';
       const moreBtnHtml = hasActions
-        ? `<button type="button" class="item-more-btn" data-toggle-item-actions="1" aria-label="항목 작업" title="중요 · 영역 · 취소 · 수정">···</button>`
+        ? `<button type="button" class="item-more-btn" data-toggle-item-actions="1" aria-label="항목 작업" title="중요 · 영역 · 날짜 · 취소 · 수정">···</button>`
         : '';
       const actionsRowHtml = hasActions
-        ? `<div class="item-actions">${prioToggleHtml}${ctxChipHtml}${microHtml}${editBtnHtml}${triageHtml}</div>`
+        ? `<div class="item-actions">${prioToggleHtml}${ctxChipHtml}${dailyMoveHtml}${microHtml}${editBtnHtml}${triageHtml}</div>`
         : '';
 
       const indentStyle = pad > 0 ? ` style="--item-indent:${pad}px"` : '';
@@ -1034,6 +1192,69 @@ export function createViewsController({
     }
   }
 
+  function bindDailyMovePopovers(canvas) {
+    canvas.querySelectorAll('.daily-move-wrap').forEach((wrap) => {
+      const srcPath = wrap.dataset.dmPath;
+      const lineIdx = Number(wrap.dataset.dmLine);
+      const curDate = wrap.dataset.dmCur || '';
+      const pop = wrap.querySelector('.daily-move-pop');
+      const toggleBtn = wrap.querySelector('[data-dm-toggle]');
+      const dateInp = wrap.querySelector('.dm-date-inp');
+      const goBtn = wrap.querySelector('[data-dm-go]');
+
+      wrap.addEventListener('click', (e) => e.stopPropagation());
+      wrap.addEventListener('dblclick', (e) => e.stopPropagation());
+
+      toggleBtn?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const willOpen = !wrap.classList.contains('open');
+        document.querySelectorAll('.daily-move-wrap.open, .add-date-wrap.open, .ctx-chip-wrap.open, .triage-wrap.picker-open, .triage-wrap.col-open')
+          .forEach((w) => w.classList.remove('open', 'picker-open', 'col-open'));
+        if (willOpen) {
+          wrap.classList.add('open');
+          if (pop) clampPopover(pop);
+        }
+      });
+
+      wrap.querySelectorAll('[data-dm-date]').forEach((btn) => {
+        btn.addEventListener('click', async (e) => {
+          e.stopPropagation();
+          const nextDate = btn.dataset.dmDate;
+          wrap.classList.remove('open');
+          if (nextDate === curDate) {
+            showToast('이미 해당 날짜의 항목입니다.');
+            return;
+          }
+          await rescheduleDailyItem({ srcPath, lineIndex: lineIdx, targetDate: nextDate });
+        });
+      });
+
+      goBtn?.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const nextDate = dateInp?.value || '';
+        wrap.classList.remove('open');
+        if (!isValidDateStr(nextDate)) {
+          showToast('올바른 날짜를 선택해 주세요.');
+          return;
+        }
+        if (nextDate === curDate) {
+          showToast('이미 해당 날짜의 항목입니다.');
+          return;
+        }
+        await rescheduleDailyItem({ srcPath, lineIndex: lineIdx, targetDate: nextDate });
+      });
+
+      dateInp?.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          goBtn?.click();
+        } else if (e.key === 'Escape') {
+          wrap.classList.remove('open');
+        }
+      });
+    });
+  }
+
   function bindCanvasInteractions(canvas) {
     const st = getState();
     const vault = getVault();
@@ -1170,6 +1391,7 @@ export function createViewsController({
 
     if (st.currentReadonly) return;
 
+    bindDailyMovePopovers(canvas);
     dragCtrl.bindContextDragHandles(canvas);
     dragCtrl.bindContextDropZones(canvas);
 
@@ -1227,26 +1449,175 @@ export function createViewsController({
     const startBulletInlineEdit = (el) => {
       if (!el || !el.isConnected) return;
       const idx = Number(el.dataset.editLine);
-      const arr = getState().currentContent.split(/\r?\n/);
+      const curState = getState();
+      const arr = curState.currentContent.split(/\r?\n/);
       const b = parseBulletLine(arr[idx]);
       if (!b) return;
-      el.closest('.item')?.classList.remove('actions-open');
-      const inp = document.createElement('input');
-      inp.className = 'inline-edit';
-      inp.value = b.text;
-      el.replaceWith(inp);
-      inp.focus(); inp.select();
-      let saved = false;
-      const commit = async () => {
-        if (saved) return; saved = true;
-        const nextLine = formatBulletLine(b, { text: inp.value });
-        if (nextLine === arr[idx]) { renderCanvas(); return; }
-        arr[idx] = nextLine;
-        await saveNow(arr.join('\n'));
+      const itemEl = el.closest('.item');
+      itemEl?.classList.remove('actions-open');
+
+      const curDailyMatch = curState.currentPath.match(/^bujo\/daily\/(\d{4}-\d{2}-\d{2})\.md$/i);
+      const curDailyDate = curDailyMatch ? curDailyMatch[1] : '';
+
+      // Non-daily document or empty placeholder: fast single-input inline edit
+      if (!curDailyDate || !b.text.trim()) {
+        const inp = document.createElement('input');
+        inp.className = 'inline-edit';
+        inp.value = b.text;
+        el.replaceWith(inp);
+        inp.focus(); inp.select();
+        let saved = false;
+        const commit = async () => {
+          if (saved) return; saved = true;
+          const nextLine = formatBulletLine(b, { text: inp.value });
+          if (nextLine === arr[idx]) { renderCanvas(); return; }
+          arr[idx] = nextLine;
+          await saveNow(arr.join('\n'));
+          renderCanvas();
+        };
+        inp.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') commit(); if (ev.key === 'Escape') { saved = true; renderCanvas(); } });
+        inp.addEventListener('blur', commit);
+        return;
+      }
+
+      // Daily log item edit: text + date selector (quick chips + calendar + optional > trace)
+      const today = getToday();
+      let selectedDate = curDailyDate;
+      const canKeepTrace = b.kind === 'todo' || b.kind === 'priority';
+
+      itemEl?.classList.add('editing');
+      const box = document.createElement('div');
+      box.className = 'item-edit-box';
+
+      const dToday = today;
+      const dTomorrow = addDaysStr(today, 1);
+      const dPlus2 = addDaysStr(today, 2);
+      const dPlus7 = addDaysStr(today, 7);
+      const dNextMon = nextMondayStr(today);
+      const presets = [
+        { label: '오늘', date: dToday },
+        { label: '내일', date: dTomorrow },
+        { label: '+2일', date: dPlus2 },
+        { label: '+1주', date: dPlus7 },
+        { label: '다음 월', date: dNextMon }
+      ];
+
+      box.innerHTML =
+        `<input type="text" class="inline-edit item-edit-text" autocomplete="off" />` +
+        `<div class="item-edit-date-row">` +
+          `<span class="item-edit-date-lbl">📅 날짜</span>` +
+          `<div class="item-edit-chips">` +
+            presets.map((p) =>
+              `<button type="button" class="dm-chip${selectedDate === p.date ? ' active' : ''}" data-ed-date="${p.date}" title="${p.date} ${formatWeekdayKo(p.date)}">${p.label}</button>`
+            ).join('') +
+          `</div>` +
+          `<input type="date" class="item-edit-date-inp" value="${curDailyDate}" aria-label="항목 날짜" />` +
+          `<span class="item-edit-date-badge"></span>` +
+        `</div>` +
+        `<div class="item-edit-foot">` +
+          (canKeepTrace
+            ? `<label class="item-edit-trace" style="display:none"><input type="checkbox" class="item-edit-trace-chk" /><span>원본에 <code>&gt;</code> 이월 흔적 남기기</span></label>`
+            : `<span></span>`) +
+          `<div class="item-edit-btns">` +
+            `<button type="button" class="micro-btn" data-ed-cancel="1">취소</button>` +
+            `<button type="button" class="micro-btn primary" data-ed-save="1">저장</button>` +
+          `</div>` +
+        `</div>`;
+
+      const textInp = box.querySelector('.item-edit-text');
+      const dateInp = box.querySelector('.item-edit-date-inp');
+      const dateBadge = box.querySelector('.item-edit-date-badge');
+      const traceWrap = box.querySelector('.item-edit-trace');
+      const traceChk = box.querySelector('.item-edit-trace-chk');
+      const saveBtn = box.querySelector('[data-ed-save]');
+      const cancelBtn = box.querySelector('[data-ed-cancel]');
+
+      textInp.value = b.text;
+      el.replaceWith(box);
+      box.addEventListener('click', (e) => e.stopPropagation());
+      box.addEventListener('dblclick', (e) => e.stopPropagation());
+
+      const syncDateUI = () => {
+        const moved = selectedDate !== curDailyDate;
+        if (dateInp && dateInp.value !== selectedDate) dateInp.value = selectedDate;
+        box.querySelectorAll('[data-ed-date]').forEach((btn) => {
+          btn.classList.toggle('active', btn.dataset.edDate === selectedDate);
+        });
+        if (dateBadge) {
+          dateBadge.textContent = moved
+            ? `→ ${formatCompactDateLabel(selectedDate, today)}`
+            : formatWeekdayKo(selectedDate);
+          dateBadge.classList.toggle('is-moved', moved);
+        }
+        if (traceWrap) traceWrap.style.display = moved ? 'inline-flex' : 'none';
+        if (saveBtn) {
+          saveBtn.textContent = moved
+            ? `${Number(selectedDate.slice(5, 7))}/${Number(selectedDate.slice(8, 10))}로 이동·저장`
+            : '저장';
+        }
+      };
+      syncDateUI();
+
+      box.querySelectorAll('[data-ed-date]').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          selectedDate = btn.dataset.edDate;
+          syncDateUI();
+        });
+      });
+
+      const onDatePick = () => {
+        if (isValidDateStr(dateInp.value)) {
+          selectedDate = dateInp.value;
+          syncDateUI();
+        }
+      };
+      dateInp?.addEventListener('input', onDatePick);
+      dateInp?.addEventListener('change', onDatePick);
+
+      let finished = false;
+      const cancel = () => {
+        if (finished) return;
+        finished = true;
         renderCanvas();
       };
-      inp.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') commit(); if (ev.key === 'Escape') { saved = true; renderCanvas(); } });
-      inp.addEventListener('blur', commit);
+      const commit = async () => {
+        if (finished) return;
+        const targetDate = isValidDateStr(dateInp?.value) ? dateInp.value : selectedDate;
+        if (!isValidDateStr(targetDate)) {
+          showToast('날짜 형식이 올바르지 않습니다.');
+          return;
+        }
+        finished = true;
+        if (saveBtn) saveBtn.disabled = true;
+        const res = await rescheduleDailyItem({
+          srcPath: curState.currentPath,
+          lineIndex: idx,
+          targetDate,
+          editedText: textInp.value,
+          keepTrace: Boolean(traceChk?.checked)
+        });
+        if (!res?.ok) {
+          finished = false;
+          if (saveBtn) saveBtn.disabled = false;
+          return;
+        }
+        if (!res.moved) renderCanvas();
+      };
+
+      saveBtn?.addEventListener('click', (e) => { e.stopPropagation(); void commit(); });
+      cancelBtn?.addEventListener('click', (e) => { e.stopPropagation(); cancel(); });
+      textInp.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter') { ev.preventDefault(); void commit(); }
+        else if (ev.key === 'Escape') { ev.preventDefault(); cancel(); }
+      });
+      dateInp?.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter') { ev.preventDefault(); void commit(); }
+        else if (ev.key === 'Escape') { ev.preventDefault(); cancel(); }
+      });
+
+      textInp.focus();
+      textInp.select();
     };
 
     canvas.querySelectorAll('[data-edit-line]').forEach((el) => {
@@ -1357,14 +1728,106 @@ export function createViewsController({
     canvas.querySelectorAll('.add-row').forEach((row) => {
       let sIdx = 0;
       let cIdx = 0;
+      const curDailyDate = row.dataset.curDaily || '';
+      let targetAddDate = curDailyDate;
+      const secId = row.dataset.addSec || '';
+      const suggestBox = secId ? canvas.querySelector(`.add-date-suggest[data-add-suggest-sec="${secId}"]`) : null;
       const btn = row.querySelector('.sym-pick');
       const ctxBtn = row.querySelector('.ctx-add-pick');
+      const dateWrap = row.querySelector('.add-date-wrap');
+      const dateBtn = row.querySelector('[data-add-date-toggle]');
+      const datePop = row.querySelector('.add-date-pop');
+      const dateInp = row.querySelector('.add-date-pop .dm-date-inp');
       const inp = row.querySelector('.add-input');
+      const submitBtn = row.querySelector('[data-row-submit]');
       const linkBtn = row.querySelector('[data-row-link]');
       const imgBtn = row.querySelector('[data-row-img]');
       const closeBtn = row.querySelector('[data-row-close]');
 
-      const insertAtRow = async (rawLine) => {
+      const syncAddDateUI = () => {
+        if (!curDailyDate || !dateBtn) return;
+        const today = getToday();
+        dateBtn.textContent = formatCompactDateLabel(targetAddDate, today);
+        dateBtn.classList.toggle('is-other-day', targetAddDate !== curDailyDate);
+        if (dateInp && dateInp.value !== targetAddDate) dateInp.value = targetAddDate;
+        dateWrap?.querySelectorAll('[data-dm-date]').forEach((b) => {
+          b.classList.toggle('active', b.dataset.dmDate === targetAddDate);
+        });
+      };
+
+      const updateAddDateSuggestion = () => {
+        if (!curDailyDate || !suggestBox) return;
+        const today = getToday();
+        const hit = detectNaturalDate(inp.value, today);
+        if (!hit || hit.date === targetAddDate) {
+          suggestBox.style.display = 'none';
+          suggestBox.innerHTML = '';
+          return;
+        }
+        suggestBox.style.display = '';
+        suggestBox.innerHTML = `<button type="button" class="suggest-pill" data-add-apply-date="${hit.date}">✦ "${escapeHtml(hit.label)}" 감지 → ${hit.date.slice(5)} ${formatWeekdayKo(hit.date)}로 지정</button>`;
+      };
+
+      suggestBox?.addEventListener('click', (e) => {
+        const b = e.target.closest('[data-add-apply-date]');
+        if (!b) return;
+        e.stopPropagation();
+        targetAddDate = b.dataset.addApplyDate;
+        syncAddDateUI();
+        updateAddDateSuggestion();
+        inp.focus();
+      });
+
+      if (dateWrap) {
+        dateWrap.addEventListener('click', (e) => e.stopPropagation());
+        dateBtn?.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const willOpen = !dateWrap.classList.contains('open');
+          document.querySelectorAll('.daily-move-wrap.open, .add-date-wrap.open, .ctx-chip-wrap.open, .triage-wrap.picker-open, .triage-wrap.col-open')
+            .forEach((w) => w.classList.remove('open', 'picker-open', 'col-open'));
+          if (willOpen) {
+            dateWrap.classList.add('open');
+            if (datePop) clampPopover(datePop);
+          }
+        });
+        dateWrap.querySelectorAll('[data-dm-date]').forEach((b) => {
+          b.addEventListener('click', (e) => {
+            e.stopPropagation();
+            targetAddDate = b.dataset.dmDate;
+            dateWrap.classList.remove('open');
+            syncAddDateUI();
+            updateAddDateSuggestion();
+            inp.focus();
+          });
+        });
+        const onAddDatePick = () => {
+          if (isValidDateStr(dateInp?.value)) {
+            targetAddDate = dateInp.value;
+            syncAddDateUI();
+            updateAddDateSuggestion();
+          }
+        };
+        dateInp?.addEventListener('input', onAddDatePick);
+        dateInp?.addEventListener('change', onAddDatePick);
+      }
+
+      const insertAtRow = async (rawLine, symKey = 'todo') => {
+        if (curDailyDate && targetAddDate && targetAddDate !== curDailyDate) {
+          const dstPath = `bujo/daily/${targetAddDate}.md`;
+          const secRegex = symKey === 'event' ? /^일정\s*·\s*핵심$/ : (symKey === 'note' ? /^메모(?:\s*·\s*회고)?$/ : /^할\s*일$/);
+          const fallbackHeading = symKey === 'event' ? '## 일정 · 핵심' : (symKey === 'note' ? '## 메모 · 회고' : '## 할 일');
+          const res = await appendEntryToFile(dstPath, [rawLine], {
+            secRegex,
+            fallbackHeading,
+            createTemplateFn: () => newDailyTemplate(targetAddDate)
+          });
+          if (res?.ok) {
+            inp.value = '';
+            updateAddDateSuggestion();
+            showToast(`${targetAddDate} ${formatWeekdayKo(targetAddDate)}에 추가됨`, '열기', () => openFile(dstPath));
+          }
+          return;
+        }
         let insertAt = Number(row.dataset.insert);
         const arr = getState().currentContent.split(/\r?\n/);
         while (insertAt > 0 && arr[insertAt - 1].trim() === '') insertAt--;
@@ -1373,9 +1836,31 @@ export function createViewsController({
         renderCanvas();
       };
 
+      const submitRowInput = async () => {
+        if (!inp.value.trim()) return;
+        let entry = inp.value.trim();
+        const sym = syms[sIdx];
+        if (isSingleHttpUrl(entry)) {
+          showToast('링크 제목 자동 변환 중...');
+          const resolved = await resolveSmartLink(entry, storage);
+          entry = resolved.markdown;
+        }
+        if ((sym.key === 'todo' || sym.key === 'priority') && !extractContextTag(entry)) {
+          const mode = addCtxModes[cIdx].key;
+          if (mode && mode !== 'none') entry = `${entry} @${mode}`;
+        }
+        await insertAtRow(sym.md + entry, sym.key);
+      };
+
       closeBtn?.addEventListener('click', (e) => {
         e.stopPropagation();
         row.classList.add('collapsed');
+        if (suggestBox) { suggestBox.style.display = 'none'; suggestBox.innerHTML = ''; }
+      });
+
+      submitBtn?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        void submitRowInput();
       });
 
       btn.addEventListener('click', (e) => {
@@ -1418,7 +1903,7 @@ export function createViewsController({
           try {
             showToast('이미지 압축·업로드 중...');
             const res = await uploadAndFormatImage(files[0], getState().currentPath, inp.value.trim());
-            await insertAtRow(`- \`–\` ${res.markdown}`);
+            await insertAtRow(`- \`–\` ${res.markdown}`, 'note');
             showToast(`이미지 첨부 완료 (${res.kb}KB ${res.ext.toUpperCase()} · EXIF 제거)`);
           } catch (err) {
             showToast(err.message || '이미지 첨부 실패');
@@ -1426,24 +1911,16 @@ export function createViewsController({
         });
       });
 
+      inp.addEventListener('input', updateAddDateSuggestion);
       inp.addEventListener('keydown', async (e) => {
         if (e.key === 'Escape') {
           row.classList.add('collapsed');
+          if (suggestBox) { suggestBox.style.display = 'none'; suggestBox.innerHTML = ''; }
           return;
         }
         if (e.key === 'Enter' && inp.value.trim()) {
-          let entry = inp.value.trim();
-          const sym = syms[sIdx];
-          if (isSingleHttpUrl(entry)) {
-            showToast('링크 제목 자동 변환 중...');
-            const resolved = await resolveSmartLink(entry, storage);
-            entry = resolved.markdown;
-          }
-          if ((sym.key === 'todo' || sym.key === 'priority') && !extractContextTag(entry)) {
-            const mode = addCtxModes[cIdx].key;
-            if (mode && mode !== 'none') entry = `${entry} @${mode}`;
-          }
-          await insertAtRow(sym.md + entry);
+          e.preventDefault();
+          await submitRowInput();
         }
       });
     });

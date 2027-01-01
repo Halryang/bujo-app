@@ -87,17 +87,20 @@ export function bindDoubleTap(el, handler) {
 
 export function clampPopover(pop) {
   if (!pop) return;
-  pop.style.left = '';
-  pop.style.right = '';
-  pop.style.transform = '';
-  requestAnimationFrame(() => {
+  const apply = () => {
+    pop.style.left = '';
+    pop.style.right = '';
+    pop.style.transform = '';
     const rect = pop.getBoundingClientRect();
+    if (!rect.width) return;
     const pad = 12;
     let dx = 0;
     if (rect.left < pad) dx = pad - rect.left;
     else if (rect.right > window.innerWidth - pad) dx = (window.innerWidth - pad) - rect.right;
     if (dx !== 0) pop.style.transform = `translateX(${Math.round(dx)}px)`;
-  });
+  };
+  apply();
+  requestAnimationFrame(apply);
 }
 
 // ============================================================
