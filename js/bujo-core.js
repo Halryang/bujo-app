@@ -535,10 +535,65 @@ export function removeBulletBlockFromLines(arr, lineIndex, blockLength) {
   return next;
 }
 
+export function moveBulletBlockToTarget(lines, srcIdx, targetIdx, placement = 'after') {
+  if (!Array.isArray(lines)) return { ok: false, reason: 'invalid-lines' };
+  if (srcIdx < 0 || srcIdx >= lines.length || targetIdx < 0 || targetIdx >= lines.length) {
+    return { ok: false, reason: 'out-of-range' };
+  }
+  if (placement !== 'before' && placement !== 'after' && placement !== 'child') {
+    return { ok: false, reason: 'invalid-placement' };
+  }
+  if (!parseBulletLine(lines[srcIdx]) || !parseBulletLine(lines[targetIdx])) {
+    return { ok: false, reason: 'not-bullet' };
+  }
+
+  const srcBlock = extractBulletBlock(lines, srcIdx);
+  const srcEnd = srcIdx + srcBlock.length;
+  if (targetIdx >= srcIdx && targetIdx < srcEnd) {
+    return { ok: false, reason: 'self-or-descendant' };
+  }
+
+  const targetBlock = extractBulletBlock(lines, targetIdx);
+  const targetEnd = targetIdx + targetBlock.length;
+
+  const getIndentLevel = (ln) => {
+    const raw = (ln.match(/^(\s*)/)?.[1] || '').replace(/\t/g, '  ');
+    return Math.floor(raw.length / 2);
+  };
+
+  const srcBaseLevel = getIndentLevel(srcBlock[0]);
+  const targetLevel = getIndentLevel(lines[targetIdx]);
+  const desiredHeadLevel = placement === 'child'
+    ? Math.min(3, targetLevel + 1)
+    : Math.min(3, targetLevel);
+
+  const movedBlock = srcBlock.map((ln) => {
+    const relLevel = Math.max(0, getIndentLevel(ln) - srcBaseLevel);
+    const nextLevel = Math.min(3, desiredHeadLevel + relLevel);
+    return `${'  '.repeat(nextLevel)}${ln.replace(/^\s*/, '')}`;
+  });
+
+  let insertIdx = placement === 'before' ? targetIdx : targetEnd;
+  const next = lines.slice();
+  next.splice(srcIdx, srcBlock.length);
+  if (srcIdx < insertIdx) insertIdx -= srcBlock.length;
+
+  if (srcIdx > 0 && srcIdx < next.length && next[srcIdx - 1].trim() === '' && next[srcIdx].trim() === '') {
+    next.splice(srcIdx, 1);
+    if (srcIdx < insertIdx) insertIdx -= 1;
+  }
+
+  next.splice(insertIdx, 0, ...movedBlock);
+
+  const changed = next.length !== lines.length || next.some((ln, idx) => ln !== lines[idx]);
+  return { ok: true, changed, lines: next, newIndex: insertIdx, blockLength: movedBlock.length };
+}
+
 export function prepareDailyReschedule({
   srcContent,
   lineIndex,
   editedText = null,
+  editedKind = null,
   keepTrace = false
 }) {
   const srcLines = String(srcContent || '').split(/\r?\n/);
@@ -546,10 +601,14 @@ export function prepareDailyReschedule({
   const parsed = parseBulletLine(srcLines[lineIndex]);
   if (!parsed) return { ok: false, error: '불렛 항목만 이동할 수 있습니다.' };
 
+  const effectiveKind = editedKind || parsed.kind;
+  const effectivePriority = editedKind ? (editedKind === 'priority') : parsed.priority;
+  const effectiveParsed = { ...parsed, kind: effectiveKind, priority: effectivePriority };
+
   const block = extractBulletBlock(srcLines, lineIndex);
   const origIndentLen = (parsed.indent || '').length;
   const nextText = editedText !== null && editedText !== undefined ? String(editedText) : parsed.text;
-  const movedHead = formatBulletLine(parsed, { indent: '', text: nextText });
+  const movedHead = formatBulletLine(effectiveParsed, { indent: '', text: nextText });
   const movedBlock = block.map((ln, idx) => {
     if (idx === 0) return movedHead;
     if (origIndentLen > 0) {
@@ -568,7 +627,7 @@ export function prepareDailyReschedule({
     nextSrcLines = removeBulletBlockFromLines(srcLines, lineIndex, block.length);
   }
 
-  const section = getDailyTargetSectionForBullet(parsed);
+  const section = getDailyTargetSectionForBullet(effectiveParsed);
   return {
     ok: true,
     originalLine: srcLines[lineIndex],

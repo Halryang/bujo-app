@@ -101,6 +101,7 @@ export function createViewsController({
     lineIndex,
     targetDate,
     editedText = null,
+    editedKind = null,
     keepTrace = false
   }) {
     if (!isValidDateStr(targetDate)) {
@@ -110,16 +111,22 @@ export function createViewsController({
     const srcDailyMatch = String(srcPath || '').match(/^bujo\/daily\/(\d{4}-\d{2}-\d{2})\.md$/i);
     const srcDate = srcDailyMatch ? srcDailyMatch[1] : '';
 
-    // Same date: only apply text edit in-place
+    // Same date: only apply text/kind edit in-place
     if (srcDate && srcDate === targetDate) {
-      if (editedText === null) return { ok: true, moved: false };
+      if (editedText === null && !editedKind) return { ok: true, moved: false };
       return withFileLock(srcPath, async () => {
         const raw = srcPath === getState().currentPath ? getState().currentContent : storage.filesMap.get(srcPath);
         if (typeof raw !== 'string') return { ok: false };
         const arr = raw.split(/\r?\n/);
         const b = parseBulletLine(arr[lineIndex]);
         if (!b) return { ok: false };
-        const nextLine = formatBulletLine(b, { text: editedText });
+        const overrides = {};
+        if (editedText !== null) overrides.text = editedText;
+        if (editedKind) {
+          overrides.kind = editedKind;
+          overrides.priority = editedKind === 'priority';
+        }
+        const nextLine = formatBulletLine(b, overrides);
         if (nextLine === arr[lineIndex]) return { ok: true, moved: false };
         arr[lineIndex] = nextLine;
         const res = await persistFile(srcPath, arr.join('\n'), { commitMsg: 'bujo: edit item' });
@@ -136,6 +143,7 @@ export function createViewsController({
       srcContent: srcRawInitial,
       lineIndex,
       editedText,
+      editedKind,
       keepTrace
     });
     if (!initialPrep.ok) {
@@ -164,6 +172,7 @@ export function createViewsController({
         srcContent: latestSrc,
         lineIndex: resolvedIdx,
         editedText,
+        editedKind,
         keepTrace
       });
       if (!finalPrep.ok) return { ok: false };
@@ -694,6 +703,7 @@ export function createViewsController({
 
     dragCtrl.bindContextDragHandles(canvas);
     dragCtrl.bindContextDropZones(canvas);
+    dragCtrl.bindItemDropTargets(canvas);
     dragCtrl.bindContextPopovers(canvas, async (taskPath, lineIdx, newCtx) => {
       await moveTaskToContext({ path: taskPath, lineIndex: lineIdx, fromCtx: '__force__' }, newCtx);
     });
@@ -960,12 +970,15 @@ export function createViewsController({
           `</span>`;
       }
 
-      const canDragCtx = !st.currentReadonly && isTaskKind && !isEmptyBullet;
-      const dragAttrs = canDragCtx
-        ? ` draggable="true" data-drag-path="${escapeAttr(st.currentPath)}" data-drag-line="${lineIdx}" data-drag-ctx="${escapeAttr(ctxTag)}"`
+      const canDragReorder = !st.currentReadonly && !isEmptyBullet;
+      const canDragCtx = canDragReorder && isTaskKind;
+      const dragAttrs = canDragReorder
+        ? ` draggable="true" data-drag-path="${escapeAttr(st.currentPath)}" data-drag-line="${lineIdx}" data-drag-ctx="${escapeAttr(ctxTag)}" data-drag-allow-ctx="${canDragCtx ? '1' : '0'}"`
         : '';
-      const glyphCls = `${b.cls}${canDragCtx ? ' ctx-draggable' : ''}`;
-      const glyphTitle = canDragCtx ? '클릭: 완료 전환 · 드래그: 영역 이동' : '클릭해 상태 전환';
+      const glyphCls = `${b.cls}${canDragReorder ? ' ctx-draggable' : ''}`;
+      const glyphTitle = canDragCtx
+        ? '클릭: 완료 전환 · 드래그: 순서/하위/영역 이동'
+        : (canDragReorder ? '드래그: 순서/하위 이동' : '클릭해 상태 전환');
 
       const hasActions = Boolean(!st.currentReadonly && !isEmptyBullet && (prioToggleHtml || ctxChipHtml || dailyMoveHtml || microHtml || editBtnHtml || triageHtml));
       const inlineCtxTagHtml = (!groupedInContext && ctxTag && !isEmptyBullet && !st.currentReadonly)
@@ -1493,6 +1506,7 @@ export function createViewsController({
     bindDailyMovePopovers(canvas);
     dragCtrl.bindContextDragHandles(canvas);
     dragCtrl.bindContextDropZones(canvas);
+    dragCtrl.bindItemDropTargets(canvas);
 
     canvas.querySelectorAll('[data-toggle-line]').forEach((el) => {
       el.addEventListener('click', async (e) => {
@@ -1595,10 +1609,21 @@ export function createViewsController({
         return;
       }
 
-      // Daily log item edit: text + date selector (quick chips + calendar + optional > trace)
+      // Daily log item edit: text + kind switcher + date selector (quick chips + calendar + optional > trace)
       const today = getToday();
       let selectedDate = curDailyDate;
-      const canKeepTrace = b.kind === 'todo' || b.kind === 'priority';
+      const baseKindGroup = b.kind === 'event' ? 'event' : ((b.kind === 'note' || b.kind === 'plain') ? 'note' : 'todo');
+      let selectedKindGroup = baseKindGroup;
+      const kindChoices = [
+        { key: 'todo', label: '• 할 일' },
+        { key: 'note', label: '– 노트' },
+        { key: 'event', label: '○ 일정' }
+      ];
+      const getEffectiveEditedKind = () => (selectedKindGroup === baseKindGroup ? null : selectedKindGroup);
+      const canKeepTraceForCurrent = () => {
+        const eff = getEffectiveEditedKind() || b.kind;
+        return eff === 'todo' || eff === 'priority';
+      };
 
       itemEl?.classList.add('editing');
       const box = document.createElement('div');
@@ -1621,6 +1646,14 @@ export function createViewsController({
 
       box.innerHTML =
         `<textarea class="inline-edit item-edit-text" rows="1" autocomplete="off"></textarea>` +
+        `<div class="item-edit-kind-row">` +
+          `<span class="item-edit-date-lbl">유형</span>` +
+          `<div class="item-edit-chips">` +
+            kindChoices.map((k) =>
+              `<button type="button" class="dm-chip${selectedKindGroup === k.key ? ' active' : ''}" data-ed-kind="${k.key}">${k.label}</button>`
+            ).join('') +
+          `</div>` +
+        `</div>` +
         `<div class="item-edit-date-row">` +
           `<span class="item-edit-date-lbl">📅 날짜</span>` +
           `<div class="item-edit-chips">` +
@@ -1634,9 +1667,7 @@ export function createViewsController({
         `<div class="item-edit-foot">` +
           `<div class="item-edit-left">` +
             `<button type="button" class="micro-btn danger" data-ed-delete="1" title="이 항목 삭제">삭제</button>` +
-            (canKeepTrace
-              ? `<label class="item-edit-trace" style="display:none"><input type="checkbox" class="item-edit-trace-chk" /><span>원본에 <code>&gt;</code> 이월 흔적 남기기</span></label>`
-              : ``) +
+            `<label class="item-edit-trace" style="display:none"><input type="checkbox" class="item-edit-trace-chk" /><span>원본에 <code>&gt;</code> 이월 흔적 남기기</span></label>` +
           `</div>` +
           `<div class="item-edit-btns">` +
             `<button type="button" class="micro-btn" data-ed-cancel="1">취소</button>` +
@@ -1666,6 +1697,9 @@ export function createViewsController({
         box.querySelectorAll('[data-ed-date]').forEach((btn) => {
           btn.classList.toggle('active', btn.dataset.edDate === selectedDate);
         });
+        box.querySelectorAll('[data-ed-kind]').forEach((btn) => {
+          btn.classList.toggle('active', btn.dataset.edKind === selectedKindGroup);
+        });
         if (dateBadge) {
           dateBadge.textContent = moved
             ? `→ ${formatCompactDateLabel(selectedDate, today)}`
@@ -1673,7 +1707,7 @@ export function createViewsController({
           dateBadge.classList.toggle('is-moved', moved);
         }
         if (deleteBtn) deleteBtn.style.display = moved ? 'none' : '';
-        if (traceWrap) traceWrap.style.display = moved ? 'inline-flex' : 'none';
+        if (traceWrap) traceWrap.style.display = (moved && canKeepTraceForCurrent()) ? 'inline-flex' : 'none';
         if (saveBtn) {
           saveBtn.textContent = moved
             ? `${Number(selectedDate.slice(5, 7))}/${Number(selectedDate.slice(8, 10))}로 이동·저장`
@@ -1681,6 +1715,14 @@ export function createViewsController({
         }
       };
       syncDateUI();
+
+      box.querySelectorAll('[data-ed-kind]').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          selectedKindGroup = btn.dataset.edKind;
+          syncDateUI();
+        });
+      });
 
       box.querySelectorAll('[data-ed-date]').forEach((btn) => {
         btn.addEventListener('click', (e) => {
@@ -1719,6 +1761,7 @@ export function createViewsController({
           lineIndex: idx,
           targetDate,
           editedText: textInp.value.replace(/\r?\n/g, ' '),
+          editedKind: getEffectiveEditedKind(),
           keepTrace: Boolean(traceChk?.checked)
         });
         if (!res?.ok) {

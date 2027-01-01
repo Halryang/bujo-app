@@ -2,8 +2,9 @@
 // Wires storage, views, modals, drag-and-drop, previews, habits UI, offline outbox & sync status.
 
 import {
-  baseName, buildVaultSummary, insertBlockIntoSection, newDailyTemplate,
-  newMonthlyTemplate, newQtTemplate, relativeAssetHref, setLineContextTag, todayStr
+  baseName, buildVaultSummary, insertBlockIntoSection, moveBulletBlockToTarget,
+  newDailyTemplate, newMonthlyTemplate, newQtTemplate, relativeAssetHref,
+  setLineContextTag, todayStr
 } from './bujo-core.js';
 import { BuJoStorage, IS_GITHUB_MODE } from './storage.js';
 import { compressImage, extractYoutubeId, generateAssetFilename } from './media.js';
@@ -143,10 +144,28 @@ async function moveTaskToContext(task, targetCtx) {
   });
 }
 
+async function reorderBulletItem({ path, srcIndex, targetIndex, placement }) {
+  if (!path || typeof srcIndex !== 'number' || typeof targetIndex !== 'number') return;
+  return withFileLock(path, async () => {
+    const content = path === state.currentPath ? state.currentContent : storage.filesMap.get(path);
+    if (typeof content !== 'string') return;
+    const arr = content.split(/\r?\n/);
+    const moved = moveBulletBlockToTarget(arr, srcIndex, targetIndex, placement);
+    if (!moved.ok || !moved.changed) return;
+
+    const res = await persistFile(path, moved.lines.join('\n'), { commitMsg: 'bujo: reorder item' });
+    if (res && res.ok) {
+      views.renderCanvas();
+      showToast(placement === 'child' ? '하위 항목으로 이동됨' : '항목 순서 변경됨');
+    }
+  });
+}
+
 const dragCtrl = createContextDragController({
   storage,
   getCurrentPath: () => state.currentPath,
-  onMoveContext: moveTaskToContext
+  onMoveContext: moveTaskToContext,
+  onReorderItem: reorderBulletItem
 });
 
 const habitsUi = createHabitsUiController({
