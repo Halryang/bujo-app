@@ -144,13 +144,13 @@ async function moveTaskToContext(task, targetCtx) {
   });
 }
 
-async function reorderBulletItem({ path, srcIndex, targetIndex, placement }) {
+async function reorderBulletItem({ path, srcIndex, targetIndex, placement, targetContext }) {
   if (!path || typeof srcIndex !== 'number' || typeof targetIndex !== 'number') return;
   return withFileLock(path, async () => {
     const content = path === state.currentPath ? state.currentContent : storage.filesMap.get(path);
     if (typeof content !== 'string') return;
     const arr = content.split(/\r?\n/);
-    const moved = moveBulletBlockToTarget(arr, srcIndex, targetIndex, placement);
+    const moved = moveBulletBlockToTarget(arr, srcIndex, targetIndex, placement, { targetContext });
     if (!moved.ok || !moved.changed) return;
 
     const res = await persistFile(path, moved.lines.join('\n'), { commitMsg: 'bujo: reorder item' });

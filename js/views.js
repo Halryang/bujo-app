@@ -600,7 +600,7 @@ export function createViewsController({
           : '';
         return (
           `<div class="ctx-row${t.priority ? ' is-priority' : ''}">` +
-            `<span class="glyph ctx-draggable ${glyphCls}" draggable="true" data-drag-path="${escapeAttr(t.path)}" data-drag-line="${t.lineIndex}" data-drag-ctx="${escapeAttr(t.context || '')}" data-ctx-toggle-path="${escapeAttr(t.path)}" data-ctx-toggle-line="${t.lineIndex}" title="클릭: 완료 처리 · 드래그: 영역 이동">${glyph}</span>` +
+            `<span class="glyph ctx-draggable ${glyphCls}" data-drag-path="${escapeAttr(t.path)}" data-drag-line="${t.lineIndex}" data-drag-ctx="${escapeAttr(t.context || '')}" data-ctx-toggle-path="${escapeAttr(t.path)}" data-ctx-toggle-line="${t.lineIndex}" title="클릭: 완료 처리 · 드래그: 영역 이동">${glyph}</span>` +
             `<div class="ctx-row-main">` +
               `<div class="ctx-row-text">${renderInline(t.cleanText, { currentPath: t.path, isGithubMode: storage.isGithubMode })}</div>` +
               `<div class="ctx-row-meta">` +
@@ -973,7 +973,7 @@ export function createViewsController({
       const canDragReorder = !st.currentReadonly && !isEmptyBullet;
       const canDragCtx = canDragReorder && isTaskKind;
       const dragAttrs = canDragReorder
-        ? ` draggable="true" data-drag-path="${escapeAttr(st.currentPath)}" data-drag-line="${lineIdx}" data-drag-ctx="${escapeAttr(ctxTag)}" data-drag-allow-ctx="${canDragCtx ? '1' : '0'}"`
+        ? ` data-drag-path="${escapeAttr(st.currentPath)}" data-drag-line="${lineIdx}" data-drag-ctx="${escapeAttr(ctxTag)}" data-drag-allow-ctx="${canDragCtx ? '1' : '0'}"`
         : '';
       const glyphCls = `${b.cls}${canDragReorder ? ' ctx-draggable' : ''}`;
       const glyphTitle = canDragCtx

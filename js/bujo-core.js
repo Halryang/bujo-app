@@ -535,7 +535,7 @@ export function removeBulletBlockFromLines(arr, lineIndex, blockLength) {
   return next;
 }
 
-export function moveBulletBlockToTarget(lines, srcIdx, targetIdx, placement = 'after') {
+export function moveBulletBlockToTarget(lines, srcIdx, targetIdx, placement = 'after', { targetContext } = {}) {
   if (!Array.isArray(lines)) return { ok: false, reason: 'invalid-lines' };
   if (srcIdx < 0 || srcIdx >= lines.length || targetIdx < 0 || targetIdx >= lines.length) {
     return { ok: false, reason: 'out-of-range' };
@@ -567,10 +567,14 @@ export function moveBulletBlockToTarget(lines, srcIdx, targetIdx, placement = 'a
     ? Math.min(3, targetLevel + 1)
     : Math.min(3, targetLevel);
 
-  const movedBlock = srcBlock.map((ln) => {
+  const movedBlock = srcBlock.map((ln, idx) => {
     const relLevel = Math.max(0, getIndentLevel(ln) - srcBaseLevel);
     const nextLevel = Math.min(3, desiredHeadLevel + relLevel);
-    return `${'  '.repeat(nextLevel)}${ln.replace(/^\s*/, '')}`;
+    let outLine = `${'  '.repeat(nextLevel)}${ln.replace(/^\s*/, '')}`;
+    if (idx === 0 && placement !== 'child' && desiredHeadLevel === 0 && typeof targetContext === 'string') {
+      outLine = setLineContextTag(outLine, targetContext);
+    }
+    return outLine;
   });
 
   let insertIdx = placement === 'before' ? targetIdx : targetEnd;
