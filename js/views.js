@@ -214,7 +214,7 @@ export function createViewsController({
     return { ok: true, moved: true, dstPath };
   }
 
-  async function deleteDailyItem({ srcPath, lineIndex, originalLine }) {
+  async function deleteItem({ srcPath, lineIndex, originalLine }) {
     return withFileLock(srcPath, async () => {
       const latestRaw = srcPath === getState().currentPath ? getState().currentContent : storage.filesMap.get(srcPath);
       if (typeof latestRaw !== 'string') {
@@ -1663,13 +1663,46 @@ export function createViewsController({
         ta.style.height = `${nextH}px`;
       };
 
+      const confirmDelete = async () => {
+        const originalLine = arr[idx];
+        const latestRaw = getLatestContent(curState.currentPath);
+        const latestLines = typeof latestRaw === 'string' ? latestRaw.split(/\r?\n/) : arr;
+        const resolvedIdx = latestLines[idx] === originalLine ? idx : latestLines.indexOf(originalLine);
+        const childCount = resolvedIdx >= 0 ? extractBulletBlock(latestLines, resolvedIdx).length - 1 : 0;
+        const preview = b.text.trim().replace(/\s+/g, ' ');
+        const label = `'${preview.length > 40 ? `${preview.slice(0, 40)}…` : preview}' 항목`;
+        const ok = await openConfirmDialog({
+          title: '항목 삭제',
+          message: childCount > 0 ? `${label}과 하위 ${childCount}개 항목을 함께 삭제할까요?` : `${label}을 삭제할까요?`,
+          okText: '삭제',
+          danger: true
+        });
+        if (!ok) return false;
+        const res = await deleteItem({ srcPath: curState.currentPath, lineIndex: idx, originalLine });
+        return Boolean(res?.ok);
+      };
+
       // Non-daily document or empty placeholder: auto-wrapping inline edit
       if (!curDailyDate || !b.text.trim()) {
         const inp = document.createElement('textarea');
         inp.className = 'inline-edit';
         inp.rows = 1;
         inp.value = b.text;
-        el.replaceWith(inp);
+        let box = null;
+        if (b.text.trim()) {
+          itemEl?.classList.add('editing');
+          inp.classList.add('item-edit-text');
+          box = document.createElement('div');
+          box.className = 'item-edit-box';
+          box.innerHTML =
+            `<div class="item-edit-foot"><div class="item-edit-btns">` +
+              `<button type="button" class="micro-btn danger" data-ed-delete="1" title="이 항목 삭제">삭제</button>` +
+              `<button type="button" class="micro-btn" data-ed-cancel="1">취소</button>` +
+              `<button type="button" class="micro-btn primary" data-ed-save="1">저장</button>` +
+            `</div></div>`;
+          box.prepend(inp);
+        }
+        el.replaceWith(box || inp);
         autoResizeInlineTextarea(inp);
         inp.addEventListener('input', () => autoResizeInlineTextarea(inp));
         inp.addEventListener('click', (ev) => ev.stopPropagation());
@@ -1692,6 +1725,26 @@ export function createViewsController({
           if (ev.key === 'Escape') { ev.preventDefault(); saved = true; renderCanvas(); }
         });
         inp.addEventListener('blur', commit);
+        if (box) {
+          // Keep focus in the text while pressing a button, so blur does not autosave before 삭제/취소 runs
+          box.addEventListener('pointerdown', (ev) => { if (ev.target !== inp) ev.preventDefault(); });
+          box.addEventListener('mousedown', (ev) => { if (ev.target !== inp) ev.preventDefault(); });
+          box.addEventListener('click', (ev) => ev.stopPropagation());
+          box.addEventListener('dblclick', (ev) => ev.stopPropagation());
+          box.querySelector('[data-ed-save]').addEventListener('click', () => { void commit(); });
+          box.querySelector('[data-ed-cancel]').addEventListener('click', () => {
+            if (saved) return;
+            saved = true;
+            renderCanvas();
+          });
+          box.querySelector('[data-ed-delete]').addEventListener('click', async () => {
+            if (saved) return;
+            saved = true;
+            if (await confirmDelete()) return;
+            saved = false;
+            if (inp.isConnected) inp.focus();
+          });
+        }
         return;
       }
 
@@ -1734,8 +1787,6 @@ export function createViewsController({
         { label: '+1주', date: dPlus7 },
         { label: '다음 월', date: dNextMon }
       ];
-
-      const originalLine = arr[idx];
 
       box.innerHTML =
         `<textarea class="inline-edit item-edit-text" rows="1" autocomplete="off"></textarea>` +
@@ -1866,43 +1917,12 @@ export function createViewsController({
 
       const removeItem = async () => {
         if (finished) return;
-        const latestRaw = curState.currentPath === getState().currentPath
-          ? getState().currentContent
-          : storage.filesMap.get(curState.currentPath);
-        const latestLines = typeof latestRaw === 'string' ? latestRaw.split(/\r?\n/) : arr;
-        let resolvedIdx = idx;
-        if (latestLines[resolvedIdx] !== originalLine) {
-          resolvedIdx = latestLines.indexOf(originalLine);
-        }
-        const block = resolvedIdx >= 0 ? extractBulletBlock(latestLines, resolvedIdx) : [originalLine];
-        const childCount = Math.max(0, block.length - 1);
-        const preview = (b.text || '').trim().replace(/\s+/g, ' ');
-        const shortPreview = preview.length > 40 ? `${preview.slice(0, 40)}…` : preview;
-        const message = childCount > 0
-          ? `'${shortPreview}' 항목과 하위 ${childCount}개 항목을 함께 삭제할까요?`
-          : (shortPreview ? `'${shortPreview}' 항목을 삭제할까요?` : '이 항목을 삭제할까요?');
-        const ok = await openConfirmDialog({
-          title: '항목 삭제',
-          message,
-          okText: '삭제',
-          danger: true
-        });
-        if (!ok || finished) return;
+        const buttons = [deleteBtn, saveBtn, cancelBtn].filter(Boolean);
         finished = true;
-        if (deleteBtn) deleteBtn.disabled = true;
-        if (saveBtn) saveBtn.disabled = true;
-        if (cancelBtn) cancelBtn.disabled = true;
-        const res = await deleteDailyItem({
-          srcPath: curState.currentPath,
-          lineIndex: idx,
-          originalLine
-        });
-        if (!res?.ok) {
-          finished = false;
-          if (deleteBtn) deleteBtn.disabled = false;
-          if (saveBtn) saveBtn.disabled = false;
-          if (cancelBtn) cancelBtn.disabled = false;
-        }
+        buttons.forEach((btn) => { btn.disabled = true; });
+        if (await confirmDelete()) return;
+        finished = false;
+        buttons.forEach((btn) => { btn.disabled = false; });
       };
 
       deleteBtn?.addEventListener('click', (e) => { e.stopPropagation(); void removeItem(); });
