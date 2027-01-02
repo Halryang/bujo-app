@@ -204,6 +204,11 @@ export function setLineContextTag(line, ctx) {
   return ctx && CONTEXT_MAP[ctx] ? `${base} @${ctx}` : base;
 }
 
+// Same as setLineContextTag for bare item text, where the tag may also be the very first word
+export function setTextContextTag(text, ctx) {
+  return setLineContextTag(` ${text || ''}`, ctx).slice(1);
+}
+
 export function guessContextTag(text, sourceTitle = '') {
   const t = String(text || '');
   const st = String(sourceTitle || '');

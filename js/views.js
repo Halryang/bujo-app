@@ -1,12 +1,12 @@
 // Views Controller: Sidebar Navigation, Contexts View, Document Canvas, Inbox Triage.
 
 import {
-  CONTEXT_MAP, addDaysStr, baseName, detectNaturalDate, escapeAttr, escapeHtml,
+  CONTEXT_DEFS, CONTEXT_MAP, addDaysStr, baseName, detectNaturalDate, escapeAttr, escapeHtml,
   applyInlineEdit, extractBulletBlock, extractContextTag, formatBulletLine, formatMultilineQuickEntries,
   getOrderedContextKeys, insertBlockIntoSection, isValidDateStr, newDailyTemplate, newMonthlyTemplate,
   findEnclosingH2, nextMondayStr, parseBulletLine, parseFrontmatter, parseMultilineQuickItems,
   prepareDailyReschedule, removeBulletBlockFromLines, resolveLineIndex, resolveRelativePath, setBulletStatusAndMove,
-  setLineContextTag, sortPriorityFirst, stripContextTag, todayStr, togglePriorityLine
+  setLineContextTag, setTextContextTag, sortPriorityFirst, stripContextTag, todayStr, togglePriorityLine
 } from './bujo-core.js';
 import {
   buildContextChipHtml, buildPreviewListHtml, findHtmlCommentEndLine,
@@ -1683,6 +1683,34 @@ export function createViewsController({
         return Boolean(res?.ok);
       };
 
+      // 영역 chips rewrite the @tag inside the text being edited, so save and cancel need no extra handling
+      const contextRowHtml =
+        `<div class="item-edit-kind-row" data-ed-ctx-row="1">` +
+          `<span class="item-edit-date-lbl">영역</span>` +
+          `<div class="item-edit-chips">` +
+            ['', ...CONTEXT_DEFS.map((c) => c.key)].map((key) =>
+              `<button type="button" class="dm-chip" data-ed-ctx="${key}">${key ? `@${key}` : '없음'}</button>`
+            ).join('') +
+          `</div>` +
+        `</div>`;
+      const bindContextRow = (box, ta) => {
+        const chips = box.querySelectorAll('[data-ed-ctx]');
+        const sync = () => {
+          const cur = extractContextTag(ta.value);
+          chips.forEach((btn) => btn.classList.toggle('active', btn.dataset.edCtx === cur));
+        };
+        chips.forEach((btn) => btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const caret = Math.min(ta.selectionEnd, setTextContextTag(ta.value, '').length);
+          ta.value = setTextContextTag(ta.value, btn.dataset.edCtx);
+          ta.setSelectionRange(caret, caret); // keep typing before the tag, not after it
+          autoResizeInlineTextarea(ta);
+          sync();
+        }));
+        ta.addEventListener('input', sync);
+        sync();
+      };
+
       // Non-daily document or empty placeholder: auto-wrapping inline edit
       if (!curDailyDate || !b.text.trim()) {
         const inp = document.createElement('textarea');
@@ -1695,13 +1723,15 @@ export function createViewsController({
           inp.classList.add('item-edit-text');
           box = document.createElement('div');
           box.className = 'item-edit-box';
-          box.innerHTML =
+          const isTask = b.kind !== 'event' && b.kind !== 'note' && b.kind !== 'plain';
+          box.innerHTML = (isTask ? contextRowHtml : '') +
             `<div class="item-edit-foot"><div class="item-edit-btns">` +
               `<button type="button" class="micro-btn danger" data-ed-delete="1" title="이 항목 삭제">삭제</button>` +
               `<button type="button" class="micro-btn" data-ed-cancel="1">취소</button>` +
               `<button type="button" class="micro-btn primary" data-ed-save="1">저장</button>` +
             `</div></div>`;
           box.prepend(inp);
+          bindContextRow(box, inp);
         }
         el.replaceWith(box || inp);
         autoResizeInlineTextarea(inp);
@@ -1799,6 +1829,7 @@ export function createViewsController({
             ).join('') +
           `</div>` +
         `</div>` +
+        contextRowHtml +
         `<div class="item-edit-date-row">` +
           `<span class="item-edit-date-lbl">📅 날짜</span>` +
           `<div class="item-edit-chips">` +
@@ -1836,7 +1867,11 @@ export function createViewsController({
       box.addEventListener('click', (e) => e.stopPropagation());
       box.addEventListener('dblclick', (e) => e.stopPropagation());
 
+      bindContextRow(box, textInp);
+      const contextRow = box.querySelector('[data-ed-ctx-row]');
+
       const syncDateUI = () => {
+        contextRow.style.display = (selectedKindGroup === 'todo' || selectedKindGroup === 'closed') ? '' : 'none';
         const moved = selectedDate !== curDailyDate;
         if (dateInp && dateInp.value !== selectedDate) dateInp.value = selectedDate;
         box.querySelectorAll('[data-ed-date]').forEach((btn) => {
