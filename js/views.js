@@ -14,6 +14,7 @@ import {
 } from './markdown.js';
 import { bindDateJump, buildDateJumpHeaderHtml, matchLogPath } from './date-jump.js';
 import { isSingleHttpUrl, resolveSmartLink } from './media.js';
+import { SNIPPET_TYPE_EVENT } from './snippets.js';
 import {
   buildMonthWeeks, extractScheduledEventDays, getWeekIndexForDay,
   parseHabitsFromMonthly, renderHabitMonthlyToolbarHtml,
@@ -856,7 +857,7 @@ export function createViewsController({
     updateStats();
 
     if (st.rawMode) {
-      canvas.innerHTML = `<textarea class="raw-editor" id="rawArea" ${st.currentReadonly ? 'readonly' : ''} spellcheck="false"></textarea>`;
+      canvas.innerHTML = `<textarea class="raw-editor" id="rawArea" data-snippets="markdown" ${st.currentReadonly ? 'readonly' : ''} spellcheck="false"></textarea>`;
       const ta = document.getElementById('rawArea');
       ta.value = st.currentContent;
       ta.addEventListener('input', () => { scheduleSave(ta.value); updateStats(); });
@@ -939,7 +940,7 @@ export function createViewsController({
           `<button type="button" class="sym-pick" data-sym="${defSym.key}" title="기호 변경 (• / * / ○ / –)">${defSym.glyph}</button>` +
           `<button type="button" class="ctx-add-pick" data-add-ctx="none" title="영역 직접 선택"${showCtxInit ? '' : ' style="display:none"'}>영역</button>` +
           datePickerHtml +
-          `<textarea class="add-input" rows="1" placeholder="새 항목 입력 (줄바꿈으로 여러 항목 · URL 가능)"></textarea>` +
+          `<textarea class="add-input" data-snippets="type" rows="1" placeholder="새 항목 입력 (줄바꿈으로 여러 항목 · URL 가능)"></textarea>` +
           `<button type="button" class="add-submit-btn" data-row-submit="1" title="항목 추가">추가</button>` +
           `<button type="button" class="add-tool-btn" data-row-link="1" title="스마트 링크/유튜브 추가">🔗</button>` +
           `<button type="button" class="add-tool-btn" data-row-img="1" title="이미지 첨부 (자동 WebP 압축)">🖼️</button>` +
@@ -2250,13 +2251,17 @@ export function createViewsController({
         void submitRowInput();
       });
 
-      btn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        sIdx = (sIdx + 1) % syms.length;
+      const setSym = (idx) => {
+        sIdx = idx;
         btn.textContent = syms[sIdx].glyph;
         btn.classList.toggle('is-priority', syms[sIdx].key === 'priority');
         if (ctxBtn) ctxBtn.style.display = (syms[sIdx].key === 'todo' || syms[sIdx].key === 'priority') ? '' : 'none';
+      };
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        setSym((sIdx + 1) % syms.length);
       });
+      inp.addEventListener(SNIPPET_TYPE_EVENT, (e) => setSym(syms.findIndex((s) => s.key === e.detail.key)));
 
       ctxBtn?.addEventListener('click', (e) => {
         e.stopPropagation();

@@ -9,7 +9,7 @@
 <meta name="apple-mobile-web-app-title" content="BuJo">
 <meta name="mobile-web-app-capable" content="yes">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com https://cdn.jsdelivr.net data:; img-src 'self' https: data: blob:; connect-src 'self' https://api.github.com https://noembed.com; frame-src https://www.youtube-nocookie.com; object-src 'none'; base-uri 'self'; form-action 'self';">
-<meta name="bujo-shell" content="bujo-shell-53e97bebd2">
+<meta name="bujo-shell" content="bujo-shell-b64667cb43">
 <link rel="manifest" href="./manifest.json">
 <link rel="apple-touch-icon" href="./icon-192.png">
 <title>BuJo · Byword Edition</title>
@@ -236,7 +236,7 @@
     <!-- Tab 1: Quick Capture (Write First -> Summary Chips -> Expandable Tray) -->
     <div class="compose-pane" id="composeQuickPane">
       <div class="compose-write-area">
-        <textarea id="qContentInput" class="compose-textarea" rows="3" placeholder="무엇을 기록할까요? (줄바꿈으로 여러 항목 · URL 가능)"></textarea>
+        <textarea id="qContentInput" data-snippets="type" class="compose-textarea" rows="3" placeholder="무엇을 기록할까요? (줄바꿈으로 여러 항목 · URL 가능)"></textarea>
         <div id="qDateSuggest" class="compose-suggest" style="display:none"></div>
         <div class="attach-preview-list" id="qAttachList"></div>
       </div>
@@ -330,7 +330,7 @@
           <input id="nDateInput" class="tray-input" type="date" />
         </div>
         <div id="nBodyField">
-          <textarea id="nBodyInput" class="compose-textarea" rows="5" placeholder="내용을 자유롭게 적어보세요 (선택 · URL 붙여넣기 가능)..."></textarea>
+          <textarea id="nBodyInput" data-snippets="markdown" class="compose-textarea" rows="5" placeholder="내용을 자유롭게 적어보세요 (선택 · URL 붙여넣기 가능)..."></textarea>
         </div>
         <div class="attach-preview-list" id="nAttachList"></div>
       </div>

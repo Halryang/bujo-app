@@ -19,6 +19,7 @@ import { createHabitsUiController } from './habits-ui.js';
 import { createRoutineUiController } from './routine-ui.js';
 import { createModalsController } from './modals.js';
 import { createViewsController } from './views.js';
+import { bindSnippets } from './snippets.js';
 
 // ============================================================
 // Central App State
@@ -1207,6 +1208,7 @@ views.bindSidebarEvents();
 modals.bindModalEvents();
 habitsUi.bindHabitModalEvents();
 routineUi.bindRoutineEvents();
+bindSnippets(document);
 
 const sharedFromUrl = takeShareFromUrl();
 

@@ -13,6 +13,7 @@ import {
   compressImage, extractYoutubeId, generateAssetFilename,
   isSingleHttpUrl, resolveSmartLink
 } from './media.js';
+import { SNIPPET_TYPE_EVENT } from './snippets.js';
 import {
   clearPendingDraft, closeMobileDrawer, openConfirmDialog, openPromptDialog, setSavePill, showToast
 } from './ui-helpers.js';
@@ -771,6 +772,9 @@ export function createModalsController({
       populateComposeSections(getEffectiveQuickTargetPath(), Boolean(extractYoutubeId(document.getElementById('qContentInput').value)));
       syncComposeSummaryChips();
       toggleComposeTray('');
+    });
+    document.getElementById('qContentInput')?.addEventListener(SNIPPET_TYPE_EVENT, (e) => {
+      document.querySelector(`#qMetaChips [data-q-sym="${e.detail.key}"]`)?.click();
     });
     document.getElementById('qCtxChips')?.addEventListener('click', (e) => {
       const btn = e.target.closest('[data-q-ctx]');
