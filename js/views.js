@@ -1759,10 +1759,10 @@ export function createViewsController({
         `</div>` +
         `<div class="item-edit-foot">` +
           `<div class="item-edit-left">` +
-            `<button type="button" class="micro-btn danger" data-ed-delete="1" title="이 항목 삭제">삭제</button>` +
             `<label class="item-edit-trace" style="display:none"><input type="checkbox" class="item-edit-trace-chk" /><span>원본에 <code>&gt;</code> 이월 흔적 남기기</span></label>` +
           `</div>` +
           `<div class="item-edit-btns">` +
+            `<button type="button" class="micro-btn danger" data-ed-delete="1" title="이 항목 삭제">삭제</button>` +
             `<button type="button" class="micro-btn" data-ed-cancel="1">취소</button>` +
             `<button type="button" class="micro-btn primary" data-ed-save="1">저장</button>` +
           `</div>` +
@@ -1799,7 +1799,6 @@ export function createViewsController({
             : formatWeekdayKo(selectedDate);
           dateBadge.classList.toggle('is-moved', moved);
         }
-        if (deleteBtn) deleteBtn.style.display = moved ? 'none' : '';
         if (traceWrap) traceWrap.style.display = (moved && canKeepTraceForCurrent()) ? 'inline-flex' : 'none';
         if (saveBtn) {
           saveBtn.textContent = moved

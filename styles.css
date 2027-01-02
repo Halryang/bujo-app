@@ -569,7 +569,7 @@ body.item-reordering, body.item-reordering * { cursor: grabbing !important; user
 .item-edit-trace input { width: 14px; height: 14px; accent-color: var(--bw-accent); }
 .item-edit-btns { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; }
 .micro-btn.danger {
-  color: var(--bw-red); border-color: transparent; background: transparent; padding: 0 6px;
+  color: var(--bw-red);
 }
 .micro-btn.danger:hover {
   color: var(--bw-red); border-color: var(--bw-red); background: var(--bw-prio-bg);
